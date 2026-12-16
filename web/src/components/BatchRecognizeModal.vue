@@ -12,8 +12,27 @@
       </div>
 
       <div class="batch-vision-body">
+        <!-- 错误或旧版 APK 提示 -->
+        <div v-if="errorMsg && !recognizing" class="batch-error-box">
+          <div class="batch-error-title">{{ isOldApkError ? '需要更新安卓客户端（APK）' : '识别未完成' }}</div>
+          <p class="muted-sm">{{ errorMsg }}</p>
+          <div class="batch-pick-actions">
+            <a
+              v-if="isOldApkError"
+              :href="apkDownloadUrl"
+              target="_blank"
+              rel="noopener"
+              class="btn btn-primary"
+            >
+              下载新版 APK（内置多商品模型）
+            </a>
+            <button type="button" class="btn btn-outline" @click="pickPhoto('camera')">重新拍照</button>
+            <button type="button" class="btn btn-outline" @click="pickPhoto('gallery')">相册选图</button>
+          </div>
+        </div>
+
         <!-- 尚未拍照或正在识别时的引导区 -->
-        <div v-if="!photoPreview && !recognizing" class="batch-empty-box">
+        <div v-if="!photoPreview && !recognizing && !errorMsg" class="batch-empty-box">
           <Camera :size="40" class="accent-icon" />
           <h3>拍一排货架或一堆商品，一次全部识别</h3>
           <p class="muted-sm">
@@ -223,6 +242,13 @@ const savedProgress = ref(0);
 const fallbackWholeImage = ref(false);
 const activeIndex = ref(0);
 const items = ref([]);
+const errorMsg = ref('');
+const isOldApkError = ref(false);
+
+const apkDownloadUrl = computed(() => {
+  const base = (store.apiBase || 'https://dongxiu.fun').replace(/\/+$/, '');
+  return `${base}/downloads/DongxiuStore.apk`;
+});
 
 const selectedCount = computed(() => items.value.filter((i) => i.selected).length);
 const allSelected = computed(() => items.value.length > 0 && selectedCount.value === items.value.length);
@@ -250,6 +276,8 @@ function resetState() {
   fallbackWholeImage.value = false;
   activeIndex.value = 0;
   items.value = [];
+  errorMsg.value = '';
+  isOldApkError.value = false;
 }
 
 function closeModal() {
@@ -259,9 +287,12 @@ function closeModal() {
 
 async function pickPhoto(source) {
   if (!isLocalVisionSupported()) {
-    showToast('端侧多商品离线识图仅在安卓 App 内可用', 'info');
+    errorMsg.value = '端侧多商品离线识图仅在安卓 App 内可用';
+    showToast(errorMsg.value, 'info');
     return;
   }
+  errorMsg.value = '';
+  isOldApkError.value = false;
   if (Capacitor.isNativePlatform()) {
     try {
       const photo = await CapCamera.getPhoto({
@@ -274,10 +305,16 @@ async function pickPhoto(source) {
         const resp = await fetch(photo.webPath);
         const blob = await resp.blob();
         await processImageBlob(blob);
+      } else {
+        errorMsg.value = '未获取到拍摄的照片，请重试或改用相册选图';
       }
       return;
     } catch (err) {
-      if (String(err?.message || '').toLowerCase().includes('cancel')) return;
+      const msg = String(err?.message || err || '');
+      if (msg.toLowerCase().includes('cancel') || msg.includes('User cancelled')) return;
+      errorMsg.value = `调用${source === 'camera' ? '摄像头' : '相册'}失败：${msg || '请检查相机权限'}`;
+      showToast(errorMsg.value, 'error', 3600);
+      return;
     }
   }
   if (source === 'camera') cameraInput.value?.click();
@@ -293,26 +330,42 @@ async function onFilePicked(e) {
 
 async function processImageBlob(fileOrBlob) {
   recognizing.value = true;
+  errorMsg.value = '';
+  isOldApkError.value = false;
   items.value = [];
   fallbackWholeImage.value = false;
+  try {
+    photoPreview.value = URL.createObjectURL(fileOrBlob);
+  } catch {}
   try {
     const res = await recognizeAllGoodsLocally(fileOrBlob, {
       storeCategories: store.categories,
       storeGoodsList: store.goodsList,
       maxItems: 20,
-      confThreshold: 0.3,
+      confThreshold: 0.25,
     });
-    photoPreview.value = res.imageDataUrl;
+    photoPreview.value = res.imageDataUrl || photoPreview.value;
     fallbackWholeImage.value = res.fallbackWholeImage;
     items.value = res.items;
     activeIndex.value = res.items[0]?.index || 0;
-    if (res.items.length > 0) {
-      showToast(`已识别出 ${res.items.length} 件商品，请核对后批量加入`, 'success');
+    const namedCount = res.items.filter((i) => i.name).length;
+    if (res.items.length > 0 && namedCount > 0) {
+      showToast(`已识别出 ${res.items.length} 件商品（${namedCount} 件已提取品名）`, 'success');
+    } else if (res.items.length > 0) {
+      showToast('已检出区域，但未识别到清晰商品文字，请对准包装正面重拍', 'info', 3500);
     } else {
       showToast('未检测到商品，请靠近重拍', 'info');
     }
   } catch (err) {
-    showToast(err?.message || '多商品识别失败', 'error');
+    const msg = String(err?.message || err || '多商品识别失败');
+    if (/not implemented|unimplemented/i.test(msg)) {
+      isOldApkError.value = true;
+      errorMsg.value = '当前手机里还是旧版 APK，尚未内置 YOLO11n + PP-OCRv5 多商品离线模型，请下载安装新版 APK（约 79.5 MB）后再试。';
+    } else {
+      errorMsg.value = `多商品识别失败：${msg}`;
+    }
+    photoPreview.value = '';
+    showToast(errorMsg.value, 'error', 4000);
   } finally {
     recognizing.value = false;
   }
