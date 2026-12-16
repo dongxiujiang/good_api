@@ -36,6 +36,22 @@ jobs:
           npm run build
           npx cap sync android
 
+      - name: Download on-device ONNX vision models (YOLO11n-SKU110K + PP-OCRv5)
+        run: |
+          MODEL_DIR="web/android/app/src/main/assets/models"
+          mkdir -p "$MODEL_DIR"
+          curl -fSL --retry 3 -o "$MODEL_DIR/sku110k-yolo11-n640.onnx" \
+            "https://huggingface.co/chistopat/sku110k-yolo11-object-detector/resolve/main/weights/sku110k-yolo11-n640.onnx"
+          curl -fSL --retry 3 -o "$MODEL_DIR/ppocrv5_det.onnx" \
+            "https://huggingface.co/ilaylow/PP_OCRv5_mobile_onnx/resolve/main/ppocrv5_det.onnx"
+          curl -fSL --retry 3 -o "$MODEL_DIR/ppocrv5_rec.onnx" \
+            "https://huggingface.co/ilaylow/PP_OCRv5_mobile_onnx/resolve/main/ppocrv5_rec.onnx"
+          if [ ! -s "$MODEL_DIR/ppocrv5_dict.txt" ]; then
+            curl -fSL --retry 3 -o "$MODEL_DIR/ppocrv5_dict.txt" \
+              "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/chinese/dict.txt"
+          fi
+          ls -lh "$MODEL_DIR"
+
       - name: Accept Android SDK licenses
         run: |
           if [ -n "${ANDROID_HOME:-}" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then

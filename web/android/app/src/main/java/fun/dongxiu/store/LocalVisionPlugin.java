@@ -2,7 +2,6 @@ package fun.dongxiu.store;
 
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
-import android.graphics.Rect;
 import android.util.Base64;
 
 import com.getcapacitor.JSArray;
@@ -11,7 +10,6 @@ import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
-import com.google.android.gms.tasks.Task;
 import com.google.android.gms.tasks.Tasks;
 import com.google.mlkit.vision.barcode.BarcodeScanner;
 import com.google.mlkit.vision.barcode.BarcodeScanning;
@@ -21,11 +19,9 @@ import com.google.mlkit.vision.label.ImageLabel;
 import com.google.mlkit.vision.label.ImageLabeler;
 import com.google.mlkit.vision.label.ImageLabeling;
 import com.google.mlkit.vision.label.defaults.ImageLabelerOptions;
-import com.google.mlkit.vision.text.Text;
-import com.google.mlkit.vision.text.TextRecognition;
-import com.google.mlkit.vision.text.TextRecognizer;
-import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions;
 
+import java.io.ByteArrayOutputStream;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -33,13 +29,13 @@ import java.util.concurrent.Executors;
 @CapacitorPlugin(name = "LocalVision")
 public class LocalVisionPlugin extends Plugin {
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
-    private TextRecognizer textRecognizer;
+    private OnnxVisionEngine onnxEngine;
     private BarcodeScanner barcodeScanner;
     private ImageLabeler imageLabeler;
 
     private synchronized void ensureClients() {
-        if (textRecognizer == null) {
-            textRecognizer = TextRecognition.getClient(new ChineseTextRecognizerOptions.Builder().build());
+        if (onnxEngine == null) {
+            onnxEngine = new OnnxVisionEngine(getContext());
         }
         if (barcodeScanner == null) {
             barcodeScanner = BarcodeScanning.getClient();
@@ -52,111 +48,213 @@ public class LocalVisionPlugin extends Plugin {
         }
     }
 
+    private Bitmap decodeBase64Bitmap(String rawBase64) {
+        if (rawBase64 == null || rawBase64.isEmpty()) return null;
+        int commaIdx = rawBase64.indexOf(',');
+        String cleanBase64 = commaIdx >= 0 ? rawBase64.substring(commaIdx + 1) : rawBase64;
+        byte[] bytes = Base64.decode(cleanBase64, Base64.DEFAULT);
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+    }
+
+    private String bitmapToDataUrl(Bitmap src, int maxSide, int quality) {
+        int w = src.getWidth();
+        int h = src.getHeight();
+        Bitmap outBmp = src;
+        if (w > maxSide || h > maxSide) {
+            float ratio = Math.min((float) maxSide / w, (float) maxSide / h);
+            int nw = Math.max(1, Math.round(w * ratio));
+            int nh = Math.max(1, Math.round(h * ratio));
+            outBmp = Bitmap.createScaledBitmap(src, nw, nh, true);
+        }
+        try {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            outBmp.compress(Bitmap.CompressFormat.JPEG, quality, baos);
+            String b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+            return "data:image/jpeg;base64," + b64;
+        } finally {
+            if (outBmp != src && !outBmp.isRecycled()) {
+                outBmp.recycle();
+            }
+        }
+    }
+
+    private JSObject runSingleItemAnalysis(Bitmap bitmap, boolean includeLabelsAlways) throws Exception {
+        JSObject item = new JSObject();
+        item.put("imageWidth", bitmap.getWidth());
+        item.put("imageHeight", bitmap.getHeight());
+
+        // 1. PP-OCRv5 Mobile ONNX 文字识别
+        List<OnnxVisionEngine.OcrLine> ocrLines = onnxEngine.recognizeText(bitmap);
+        JSArray linesArr = new JSArray();
+        StringBuilder fullText = new StringBuilder();
+        for (OnnxVisionEngine.OcrLine line : ocrLines) {
+            if (line.text == null || line.text.trim().isEmpty()) continue;
+            if (fullText.length() > 0) fullText.append('\n');
+            fullText.append(line.text.trim());
+
+            JSObject lo = new JSObject();
+            lo.put("text", line.text.trim());
+            lo.put("confidence", line.confidence);
+            lo.put("left", line.left);
+            lo.put("top", line.top);
+            lo.put("width", line.width);
+            lo.put("height", line.height);
+            lo.put("area", line.width * line.height);
+            linesArr.put(lo);
+        }
+        item.put("lines", linesArr);
+        item.put("fullText", fullText.toString());
+
+        // 2. 条码识别
+        InputImage inputImage = InputImage.fromBitmap(bitmap, 0);
+        JSArray barcodesArr = new JSArray();
+        try {
+            List<Barcode> barcodes = Tasks.await(barcodeScanner.process(inputImage));
+            if (barcodes != null) {
+                for (Barcode b : barcodes) {
+                    String raw = b.getRawValue();
+                    if (raw != null && !raw.trim().isEmpty()) {
+                        barcodesArr.put(raw.trim());
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        item.put("barcodes", barcodesArr);
+
+        // 3. 通用视觉标签（单品模式总是跑；多品模式仅在无文字时兜底）
+        JSArray labelsArr = new JSArray();
+        if (includeLabelsAlways || ocrLines.isEmpty()) {
+            try {
+                List<ImageLabel> labels = Tasks.await(imageLabeler.process(inputImage));
+                if (labels != null) {
+                    for (ImageLabel l : labels) {
+                        JSObject lo = new JSObject();
+                        lo.put("text", l.getText());
+                        lo.put("confidence", l.getConfidence());
+                        labelsArr.put(lo);
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        item.put("labels", labelsArr);
+        return item;
+    }
+
+    /**
+     * 单件商品离线识图（已升级为 PP-OCRv5 Mobile ONNX + 条码 + 视觉标签）
+     */
     @PluginMethod
     public void analyzeImage(PluginCall call) {
-        String rawBase64 = call.getString("base64", "");
+        final String rawBase64 = call.getString("base64", "");
         if (rawBase64 == null || rawBase64.isEmpty()) {
             call.reject("缺少图片数据");
             return;
         }
-        int commaIdx = rawBase64.indexOf(',');
-        final String cleanBase64 = commaIdx >= 0 ? rawBase64.substring(commaIdx + 1) : rawBase64;
-
         executor.execute(() -> {
             Bitmap bitmap = null;
             try {
-                byte[] bytes = Base64.decode(cleanBase64, Base64.DEFAULT);
-                bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+                bitmap = decodeBase64Bitmap(rawBase64);
                 if (bitmap == null) {
                     call.reject("无法解析图片内容");
                     return;
                 }
                 ensureClients();
-                final int imgWidth = bitmap.getWidth();
-                final int imgHeight = bitmap.getHeight();
-                final InputImage image = InputImage.fromBitmap(bitmap, 0);
-
-                Task<Text> textTask = textRecognizer.process(image);
-                Task<List<Barcode>> barcodeTask = barcodeScanner.process(image);
-                Task<List<ImageLabel>> labelTask = imageLabeler.process(image);
-
-                final Bitmap bmpRef = bitmap;
-                Tasks.whenAllComplete(textTask, barcodeTask, labelTask).addOnCompleteListener(allTask -> {
-                    try {
-                        JSObject result = new JSObject();
-                        result.put("imageWidth", imgWidth);
-                        result.put("imageHeight", imgHeight);
-
-                        JSArray linesArr = new JSArray();
-                        StringBuilder fullText = new StringBuilder();
-                        if (textTask.isSuccessful() && textTask.getResult() != null) {
-                            Text textResult = textTask.getResult();
-                            for (Text.TextBlock block : textResult.getTextBlocks()) {
-                                for (Text.Line line : block.getLines()) {
-                                    String t = line.getText() == null ? "" : line.getText().trim();
-                                    if (t.isEmpty()) continue;
-                                    if (fullText.length() > 0) fullText.append('\n');
-                                    fullText.append(t);
-
-                                    JSObject lineObj = new JSObject();
-                                    lineObj.put("text", t);
-                                    Rect box = line.getBoundingBox();
-                                    if (box != null) {
-                                        lineObj.put("left", box.left);
-                                        lineObj.put("top", box.top);
-                                        lineObj.put("width", box.width());
-                                        lineObj.put("height", box.height());
-                                        lineObj.put("area", box.width() * box.height());
-                                    } else {
-                                        lineObj.put("left", 0);
-                                        lineObj.put("top", 0);
-                                        lineObj.put("width", 0);
-                                        lineObj.put("height", 0);
-                                        lineObj.put("area", 0);
-                                    }
-                                    linesArr.put(lineObj);
-                                }
-                            }
-                        }
-                        result.put("lines", linesArr);
-                        result.put("fullText", fullText.toString());
-
-                        JSArray barcodesArr = new JSArray();
-                        if (barcodeTask.isSuccessful() && barcodeTask.getResult() != null) {
-                            for (Barcode b : barcodeTask.getResult()) {
-                                String raw = b.getRawValue();
-                                if (raw != null && !raw.trim().isEmpty()) {
-                                    barcodesArr.put(raw.trim());
-                                }
-                            }
-                        }
-                        result.put("barcodes", barcodesArr);
-
-                        JSArray labelsArr = new JSArray();
-                        if (labelTask.isSuccessful() && labelTask.getResult() != null) {
-                            for (ImageLabel l : labelTask.getResult()) {
-                                JSObject lo = new JSObject();
-                                lo.put("text", l.getText());
-                                lo.put("confidence", l.getConfidence());
-                                labelsArr.put(lo);
-                            }
-                        }
-                        result.put("labels", labelsArr);
-
-                        call.resolve(result);
-                    } catch (Exception e) {
-                        call.reject("本地识图处理失败: " + e.getMessage());
-                    } finally {
-                        if (!bmpRef.isRecycled()) {
-                            bmpRef.recycle();
-                        }
-                    }
-                });
+                JSObject result = runSingleItemAnalysis(bitmap, true);
+                result.put("engine", "ppocrv5-onnx");
+                call.resolve(result);
             } catch (Exception e) {
+                call.reject("本地识图失败: " + e.getMessage());
+            } finally {
                 if (bitmap != null && !bitmap.isRecycled()) {
                     bitmap.recycle();
                 }
-                call.reject("本地识图初始化失败: " + e.getMessage());
+            }
+        });
+    }
+
+    /**
+     * 一拍多识：SKU-110K YOLO11n 框出图中所有商品 -> 逐框裁剪 -> PP-OCRv5 + 条码识别
+     */
+    @PluginMethod
+    public void detectAndRecognizeAll(PluginCall call) {
+        final String rawBase64 = call.getString("base64", "");
+        if (rawBase64 == null || rawBase64.isEmpty()) {
+            call.reject("缺少图片数据");
+            return;
+        }
+        final float confThresh = call.getFloat("confThreshold", 0.30f);
+        final int maxItems = Math.max(1, Math.min(30, call.getInt("maxItems", 20)));
+
+        executor.execute(() -> {
+            Bitmap bitmap = null;
+            try {
+                bitmap = decodeBase64Bitmap(rawBase64);
+                if (bitmap == null) {
+                    call.reject("无法解析图片内容");
+                    return;
+                }
+                ensureClients();
+                int imgW = bitmap.getWidth();
+                int imgH = bitmap.getHeight();
+
+                List<OnnxVisionEngine.ProductBox> boxes =
+                        onnxEngine.detectProducts(bitmap, confThresh, 0.45f, maxItems);
+                boolean fallbackWholeImage = false;
+                if (boxes.isEmpty()) {
+                    boxes = new ArrayList<>();
+                    boxes.add(new OnnxVisionEngine.ProductBox(0, 0, imgW, imgH, 1.0f));
+                    fallbackWholeImage = true;
+                }
+
+                JSArray itemsArr = new JSArray();
+                for (int i = 0; i < boxes.size(); i++) {
+                    OnnxVisionEngine.ProductBox b = boxes.get(i);
+                    float bw = b.x2 - b.x1;
+                    float bh = b.y2 - b.y1;
+                    // 适当外扩 3% 避免边缘文字被切掉
+                    int padX = Math.round(bw * 0.03f);
+                    int padY = Math.round(bh * 0.03f);
+                    int x1 = Math.max(0, Math.round(b.x1) - padX);
+                    int y1 = Math.max(0, Math.round(b.y1) - padY);
+                    int x2 = Math.min(imgW, Math.round(b.x2) + padX);
+                    int y2 = Math.min(imgH, Math.round(b.y2) + padY);
+                    int cw = x2 - x1;
+                    int ch = y2 - y1;
+                    if (cw < 16 || ch < 16) continue;
+
+                    Bitmap crop = Bitmap.createBitmap(bitmap, x1, y1, cw, ch);
+                    try {
+                        JSObject itemObj = runSingleItemAnalysis(crop, false);
+                        itemObj.put("index", itemsArr.length() + 1);
+                        itemObj.put("confidence", b.confidence);
+
+                        JSObject boxObj = new JSObject();
+                        boxObj.put("x", b.x1 / imgW);
+                        boxObj.put("y", b.y1 / imgH);
+                        boxObj.put("w", bw / imgW);
+                        boxObj.put("h", bh / imgH);
+                        itemObj.put("box", boxObj);
+
+                        itemObj.put("cropBase64", bitmapToDataUrl(crop, 480, 82));
+                        itemsArr.put(itemObj);
+                    } finally {
+                        if (!crop.isRecycled()) crop.recycle();
+                    }
+                }
+
+                JSObject result = new JSObject();
+                result.put("imageWidth", imgW);
+                result.put("imageHeight", imgH);
+                result.put("engine", "yolo11n-sku110k+ppocrv5");
+                result.put("fallbackWholeImage", fallbackWholeImage);
+                result.put("items", itemsArr);
+                call.resolve(result);
+            } catch (Exception e) {
+                call.reject("多商品识图失败: " + e.getMessage());
+            } finally {
+                if (bitmap != null && !bitmap.isRecycled()) {
+                    bitmap.recycle();
+                }
             }
         });
     }
@@ -165,7 +263,7 @@ public class LocalVisionPlugin extends Plugin {
     protected void handleOnDestroy() {
         super.handleOnDestroy();
         try {
-            if (textRecognizer != null) textRecognizer.close();
+            if (onnxEngine != null) onnxEngine.close();
             if (barcodeScanner != null) barcodeScanner.close();
             if (imageLabeler != null) imageLabeler.close();
         } catch (Exception ignored) {}

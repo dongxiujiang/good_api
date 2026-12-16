@@ -1,0 +1,373 @@
+<template>
+  <div v-if="open" class="modal-mask batch-vision-mask" @click.self="closeModal">
+    <div class="batch-vision-sheet">
+      <div class="batch-vision-header">
+        <div class="batch-vision-title">
+          <Sparkles :size="18" class="accent-icon" />
+          <span>一拍多识 · 批量上架</span>
+        </div>
+        <button type="button" class="icon-close-btn" @click="closeModal" title="关闭">
+          <X :size="18" />
+        </button>
+      </div>
+
+      <div class="batch-vision-body">
+        <!-- 尚未拍照或正在识别时的引导区 -->
+        <div v-if="!photoPreview && !recognizing" class="batch-empty-box">
+          <Camera :size="40" class="accent-icon" />
+          <h3>拍一排货架或一堆商品，一次全部识别</h3>
+          <p class="muted-sm">
+            内置 YOLO11n 货架检测 + PP-OCRv5 中文识别，自动框出每个商品、裁剪封面图并匹配对应分类。
+            建议单次拍 3–12 件，包装文字清晰识别率最高。
+          </p>
+          <div class="batch-pick-actions">
+            <button type="button" class="btn btn-primary" @click="pickPhoto('camera')">
+              <Camera :size="16" />
+              <span>立即拍照</span>
+            </button>
+            <button type="button" class="btn btn-outline" @click="pickPhoto('gallery')">
+              <ImageIcon :size="16" />
+              <span>相册选图</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- 识别加载中 -->
+        <div v-if="recognizing" class="batch-loading-box">
+          <div class="batch-spinner"></div>
+          <div class="batch-loading-title">正在离线框选并逐件识别商品...</div>
+          <p class="muted-sm">首次启动 ONNX 模型需加载约 2–4 秒，后续识别更快</p>
+        </div>
+
+        <!-- 识别结果区：原图选框叠加 + 逐件编辑卡片 -->
+        <template v-if="photoPreview && !recognizing">
+          <div class="batch-stage-card">
+            <div class="batch-stage-wrap">
+              <img :src="photoPreview" alt="识别原图" class="batch-stage-img" />
+              <button
+                v-for="item in items"
+                :key="item.index"
+                type="button"
+                :class="['batch-bbox', item.selected && 'selected', activeIndex === item.index && 'focused']"
+                :style="boxStyle(item.box)"
+                @click="toggleBox(item)"
+              >
+                <span class="batch-bbox-tag">#{{ item.index }}</span>
+              </button>
+            </div>
+            <div class="batch-stage-bar">
+              <span class="muted-sm">
+                检出 <strong>{{ items.length }}</strong> 件 · 已选 <strong>{{ selectedCount }}</strong> 件
+                <template v-if="fallbackWholeImage">（整图兜底）</template>
+              </span>
+              <div class="batch-stage-btns">
+                <button type="button" class="btn-sm" @click="toggleSelectAll">
+                  {{ allSelected ? '全不选' : '全选' }}
+                </button>
+                <button type="button" class="btn-sm" @click="pickPhoto('camera')">重拍</button>
+                <button type="button" class="btn-sm" @click="pickPhoto('gallery')">换图</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 待上架商品卡片列表 -->
+          <div class="batch-items-list">
+            <div
+              v-for="item in items"
+              :key="item.index"
+              :id="`batch-item-${item.index}`"
+              :class="['batch-item-card', !item.selected && 'dimmed', activeIndex === item.index && 'focused']"
+              @click="activeIndex = item.index"
+            >
+              <div class="batch-item-top">
+                <label class="batch-check-label" @click.stop>
+                  <input v-model="item.selected" type="checkbox" />
+                  <span class="batch-item-no">#{{ item.index }}</span>
+                </label>
+
+                <img
+                  v-if="item.cropBase64"
+                  :src="item.cropBase64"
+                  alt="商品裁图"
+                  class="batch-crop-thumb"
+                />
+
+                <div class="batch-item-fields">
+                  <input
+                    v-model="item.name"
+                    type="text"
+                    class="input batch-name-input"
+                    placeholder="商品名称（必填）"
+                  />
+
+                  <div class="batch-cat-row">
+                    <select v-model="item.category" class="select-compact batch-cat-select">
+                      <option value="">未分类</option>
+                      <option v-for="cat in store.categories" :key="cat" :value="cat">{{ cat }}</option>
+                    </select>
+                    <button
+                      v-if="item.suggestedCategory && !store.categories.includes(item.suggestedCategory)"
+                      type="button"
+                      class="btn-sm btn-primary"
+                      @click.stop="createAndUseCategory(item)"
+                    >
+                      ＋新建「{{ item.suggestedCategory }}」
+                    </button>
+                  </div>
+
+                  <div class="batch-price-row">
+                    <input
+                      v-model="item.price"
+                      type="number"
+                      step="0.01"
+                      inputmode="decimal"
+                      class="input batch-mini-input"
+                      placeholder="售价 ¥"
+                    />
+                    <input
+                      v-model="item.purchasePrice"
+                      type="number"
+                      step="0.01"
+                      inputmode="decimal"
+                      class="input batch-mini-input"
+                      placeholder="进价 ¥"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <!-- 重复提醒 / 条码 / 规格 -->
+              <div v-if="item.duplicate || item.barcode || item.attrs?.length" class="batch-item-meta">
+                <span v-if="item.duplicate" class="batch-dup-tag">
+                  ⚠️ 店内已有（{{ item.duplicate.reason }}：{{ item.duplicate.goods.name }}）
+                </span>
+                <span v-if="item.barcode" class="batch-meta-pill">条码 {{ item.barcode }}</span>
+                <span v-for="(a, ai) in item.attrs" :key="ai" class="batch-meta-pill">
+                  {{ a.key }}: {{ a.value }}
+                </span>
+              </div>
+
+              <!-- PP-OCRv5 候选词条 -->
+              <div v-if="item.candidates?.length" class="vision-chips batch-chips">
+                <button
+                  v-for="(cand, ci) in item.candidates.slice(0, 6)"
+                  :key="ci"
+                  type="button"
+                  :class="['vision-chip', item.name === cand && 'active']"
+                  @click.stop="item.name = cand"
+                >
+                  {{ cand }}
+                </button>
+              </div>
+            </div>
+          </div>
+        </template>
+      </div>
+
+      <!-- 底部提交栏 -->
+      <div v-if="items.length > 0 && !recognizing" class="batch-vision-footer">
+        <button type="button" class="btn btn-outline" :disabled="saving" @click="closeModal">取消</button>
+        <button
+          type="button"
+          class="btn btn-primary batch-submit-btn"
+          :disabled="saving || selectedCount === 0"
+          @click="saveSelectedItems"
+        >
+          {{ saving ? `正在入库 (${savedProgress}/${selectedCount})...` : `一键加入对应分类（${selectedCount} 件）` }}
+        </button>
+      </div>
+
+      <input
+        ref="cameraInput"
+        type="file"
+        accept="image/*"
+        capture="environment"
+        style="display: none"
+        @change="onFilePicked"
+      />
+      <input
+        ref="galleryInput"
+        type="file"
+        accept="image/*"
+        style="display: none"
+        @change="onFilePicked"
+      />
+    </div>
+  </div>
+</template>
+
+<script setup>
+import { ref, computed, watch } from 'vue';
+import { Camera, Image as ImageIcon, Sparkles, X } from 'lucide-vue-next';
+import { store, upsertGoods, saveCategoriesList, showToast } from '../utils/store.js';
+import {
+  isLocalVisionSupported,
+  recognizeAllGoodsLocally,
+  dataUrlToBlob,
+} from '../utils/localVision.js';
+
+const props = defineProps({
+  open: { type: Boolean, default: false },
+});
+const emit = defineEmits(['close']);
+
+const cameraInput = ref(null);
+const galleryInput = ref(null);
+
+const photoPreview = ref('');
+const recognizing = ref(false);
+const saving = ref(false);
+const savedProgress = ref(0);
+const fallbackWholeImage = ref(false);
+const activeIndex = ref(0);
+const items = ref([]);
+
+const selectedCount = computed(() => items.value.filter((i) => i.selected).length);
+const allSelected = computed(() => items.value.length > 0 && selectedCount.value === items.value.length);
+
+watch(
+  () => props.open,
+  (val) => {
+    if (!val) {
+      resetState();
+    }
+  }
+);
+
+function resetState() {
+  photoPreview.value = '';
+  recognizing.value = false;
+  saving.value = false;
+  savedProgress.value = 0;
+  fallbackWholeImage.value = false;
+  activeIndex.value = 0;
+  items.value = [];
+}
+
+function closeModal() {
+  if (saving.value) return;
+  emit('close');
+}
+
+function pickPhoto(source) {
+  if (!isLocalVisionSupported()) {
+    showToast('端侧多商品离线识图仅在安卓 App 内可用', 'info');
+    return;
+  }
+  if (source === 'camera') cameraInput.value?.click();
+  else galleryInput.value?.click();
+}
+
+async function onFilePicked(e) {
+  const file = e.target.files?.[0];
+  e.target.value = '';
+  if (!file) return;
+
+  recognizing.value = true;
+  items.value = [];
+  fallbackWholeImage.value = false;
+  try {
+    const res = await recognizeAllGoodsLocally(file, {
+      storeCategories: store.categories,
+      storeGoodsList: store.goodsList,
+      maxItems: 20,
+      confThreshold: 0.3,
+    });
+    photoPreview.value = res.imageDataUrl;
+    fallbackWholeImage.value = res.fallbackWholeImage;
+    items.value = res.items;
+    activeIndex.value = res.items[0]?.index || 0;
+    if (res.items.length > 0) {
+      showToast(`已识别出 ${res.items.length} 件商品，请核对后批量加入`, 'success');
+    } else {
+      showToast('未检测到商品，请靠近重拍', 'info');
+    }
+  } catch (err) {
+    showToast(err?.message || '多商品识别失败', 'error');
+  } finally {
+    recognizing.value = false;
+  }
+}
+
+function boxStyle(box) {
+  const x = Math.max(0, Math.min(1, Number(box?.x) || 0)) * 100;
+  const y = Math.max(0, Math.min(1, Number(box?.y) || 0)) * 100;
+  const w = Math.max(0.02, Math.min(1, Number(box?.w) || 0.1)) * 100;
+  const h = Math.max(0.02, Math.min(1, Number(box?.h) || 0.1)) * 100;
+  return {
+    left: `${x}%`,
+    top: `${y}%`,
+    width: `${w}%`,
+    height: `${h}%`,
+  };
+}
+
+function toggleBox(item) {
+  item.selected = !item.selected;
+  activeIndex.value = item.index;
+  const el = document.getElementById(`batch-item-${item.index}`);
+  if (el) el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+function toggleSelectAll() {
+  const target = !allSelected.value;
+  for (const it of items.value) {
+    it.selected = target;
+  }
+}
+
+async function createAndUseCategory(item) {
+  const cat = String(item.suggestedCategory || '').trim();
+  if (!cat) return;
+  if (!store.categories.includes(cat)) {
+    await saveCategoriesList([...store.categories, cat]);
+  }
+  item.category = cat;
+  showToast(`已新建并选中分类「${cat}」`, 'success');
+}
+
+async function saveSelectedItems() {
+  const chosen = items.value.filter((i) => i.selected);
+  if (chosen.length === 0) return;
+
+  const unnamed = chosen.filter((i) => !String(i.name || '').trim());
+  if (unnamed.length > 0) {
+    showToast(`还有 ${unnamed.length} 件已选商品未填名称（如 #${unnamed[0].index}）`, 'error');
+    activeIndex.value = unnamed[0].index;
+    const el = document.getElementById(`batch-item-${unnamed[0].index}`);
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    return;
+  }
+
+  saving.value = true;
+  savedProgress.value = 0;
+  try {
+    for (const it of chosen) {
+      const cat = String(it.category || '').trim();
+      if (cat && !store.categories.includes(cat)) {
+        await saveCategoriesList([...store.categories, cat]);
+      }
+      const cropBlob = it.cropBase64 ? dataUrlToBlob(it.cropBase64) : null;
+      await upsertGoods(
+        {
+          name: String(it.name || '').trim(),
+          code: String(it.barcode || '').trim(),
+          price: it.price,
+          purchasePrice: it.purchasePrice,
+          stock: '',
+          category: cat,
+          customAttrs: Array.isArray(it.attrs) ? it.attrs : [],
+        },
+        cropBlob
+      );
+      savedProgress.value += 1;
+    }
+    showToast(`已成功批量上架 ${chosen.length} 件商品到对应分类`, 'success', 3200);
+    emit('close');
+  } catch (err) {
+    showToast('批量入库失败：' + (err?.message || '未知错误'), 'error');
+  } finally {
+    saving.value = false;
+  }
+}
+</script>

@@ -168,7 +168,7 @@ export function isLocalVisionSupported() {
   return Capacitor.isNativePlatform();
 }
 
-async function blobOrUrlToBase64(input) {
+async function blobOrUrlToBase64(input, maxSide = 1280) {
   let blob = input;
   if (typeof input === 'string') {
     const resp = await fetch(input);
@@ -179,7 +179,6 @@ async function blobOrUrlToBase64(input) {
     const img = new Image();
     img.onload = () => {
       try {
-        const maxSide = 1280;
         let w = img.naturalWidth || img.width;
         let h = img.naturalHeight || img.height;
         if (w > maxSide || h > maxSide) {
@@ -206,6 +205,19 @@ async function blobOrUrlToBase64(input) {
     };
     img.src = url;
   });
+}
+
+export function dataUrlToBlob(dataUrl) {
+  const parts = String(dataUrl || '').split(',');
+  const mimeMatch = parts[0]?.match(/:(.*?);/);
+  const mime = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+  const binary = atob(parts[1] || '');
+  const len = binary.length;
+  const arr = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    arr[i] = binary.charCodeAt(i);
+  }
+  return new Blob([arr], { type: mime });
 }
 
 function isNoiseLine(text) {
@@ -434,5 +446,88 @@ export async function recognizeGoodsLocally(blobOrUrl, { storeCategories = [], s
     attrs,
     labels: labels.slice(0, 5),
     rawLineCount: lines.length,
+    engine: raw?.engine || 'ppocrv5-onnx',
+  };
+}
+
+function findPossibleDuplicate(name, barcode, storeGoodsList = []) {
+  const bc = String(barcode || '').trim();
+  if (bc) {
+    const byCode = storeGoodsList.find((g) => String(g.code || '').trim() === bc);
+    if (byCode) return { reason: '同条码', goods: byCode };
+  }
+  const norm = cleanTextToken(name).toLowerCase().replace(/\s+/g, '');
+  if (norm && norm.length >= 2) {
+    const byName = storeGoodsList.find(
+      (g) => cleanTextToken(g.name || '').toLowerCase().replace(/\s+/g, '') === norm
+    );
+    if (byName) return { reason: '同品名', goods: byName };
+  }
+  return null;
+}
+
+/**
+ * 一拍多识：检测照片内所有商品 -> 逐框裁剪 -> PP-OCRv5 + 条码 + 分类推断
+ */
+export async function recognizeAllGoodsLocally(
+  blobOrUrl,
+  { storeCategories = [], storeGoodsList = [], maxItems = 20, confThreshold = 0.3 } = {}
+) {
+  if (!Capacitor.isNativePlatform()) {
+    throw new Error('端侧多商品识图仅在安卓客户端可用');
+  }
+  const base64 = await blobOrUrlToBase64(blobOrUrl, 1600);
+  const raw = await LocalVision.detectAndRecognizeAll({
+    base64,
+    maxItems,
+    confThreshold,
+  });
+
+  const rawItems = Array.isArray(raw?.items) ? raw.items : [];
+  const items = rawItems.map((it, idx) => {
+    const lines = Array.isArray(it?.lines) ? it.lines : [];
+    const fullText = String(it?.fullText || '');
+    const barcodes = Array.isArray(it?.barcodes) ? it.barcodes : [];
+    const labels = Array.isArray(it?.labels) ? it.labels : [];
+
+    const { name, candidates } = buildNameAndCandidates(lines, labels, it?.imageHeight);
+    const attrs = extractAttrs(fullText);
+    const barcode = barcodes.find((b) => /^\d{8,14}$/.test(b)) || barcodes[0] || '';
+    const { category, suggestedCategory, source } = classifyGoods({
+      fullText,
+      lines,
+      labels,
+      storeCategories,
+      storeGoodsList,
+    });
+    const duplicate = findPossibleDuplicate(name, barcode, storeGoodsList);
+
+    return {
+      index: it?.index || idx + 1,
+      confidence: Number(it?.confidence || 0),
+      box: it?.box || { x: 0, y: 0, w: 1, h: 1 },
+      cropBase64: it?.cropBase64 || '',
+      name,
+      candidates,
+      category,
+      suggestedCategory,
+      categorySource: source,
+      barcode,
+      attrs,
+      price: '',
+      purchasePrice: '',
+      selected: !duplicate,
+      duplicate,
+      rawLineCount: lines.length,
+    };
+  });
+
+  return {
+    imageDataUrl: base64,
+    imageWidth: raw?.imageWidth || 0,
+    imageHeight: raw?.imageHeight || 0,
+    engine: raw?.engine || 'yolo11n-sku110k+ppocrv5',
+    fallbackWholeImage: Boolean(raw?.fallbackWholeImage),
+    items,
   };
 }

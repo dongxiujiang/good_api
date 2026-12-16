@@ -28,6 +28,10 @@
             {{ b.name }} ({{ b.count }})
           </option>
         </select>
+        <button v-if="store.isNative" class="btn btn-outline" @click="showBatchRecognize = true" title="拍一张照片识别全部商品并批量上架">
+          <Sparkles :size="15" />
+          <span>一拍多识</span>
+        </button>
         <button class="btn btn-outline" @click="triggerPhotoAdd" title="拍照直接添加新商品">
           <Camera :size="15" />
           <span>拍照添加</span>
@@ -308,6 +312,7 @@
     />
 
     <CategoryModal :open="showCatModal" @close="showCatModal = false" />
+    <BatchRecognizeModal :open="showBatchRecognize" @close="showBatchRecognize = false" />
     <BarcodeScanner
       :open="scannerOpen"
       :title="scannerMode === 'add' ? '扫码添加商品' : '扫码搜索商品'"
@@ -319,7 +324,7 @@
 
 <script setup>
 import { ref, computed } from 'vue';
-import { Package, Camera, ScanBarcode, Plus, SlidersHorizontal, Search, X } from 'lucide-vue-next';
+import { Package, Camera, ScanBarcode, Plus, SlidersHorizontal, Search, X, Sparkles } from 'lucide-vue-next';
 import {
   store,
   getImageSrc,
@@ -335,12 +340,14 @@ import {
 import { checkOtaUpdate } from '../utils/ota.js';
 import { formatMoney, formatProfitRate, compressImageFile, exportGoodsToCsv } from '../utils/calc.js';
 import CategoryModal from '../components/CategoryModal.vue';
+import BatchRecognizeModal from '../components/BatchRecognizeModal.vue';
 import BarcodeScanner from '../components/BarcodeScanner.vue';
 
 const currentCategory = ref('all');
 const searchKeyword = ref('');
 const viewMode = ref(window.innerWidth >= 960 ? 'table' : 'list');
 const showCatModal = ref(false);
+const showBatchRecognize = ref(false);
 const showMoreSheet = ref(false);
 const showAddSheet = ref(false);
 const scannerOpen = ref(false);
@@ -356,11 +363,14 @@ const moreSheetActions = computed(() => [
   { name: '批量删除当前分类商品', action: 'batchDelete', color: '#dc2626' },
 ]);
 
-const addSheetActions = [
-  { name: '扫码添加 / 查重', subname: '使用摄像头扫描商品条码', action: 'scan', color: '#059669' },
-  { name: '拍照识别建档', subname: '拍照自动识别商品名、条码并匹配分类', action: 'photo' },
+const addSheetActions = computed(() => [
+  ...(store.isNative
+    ? [{ name: '拍照识别全部商品（批量上架）', subname: '一拍多识 · 自动裁图并归入对应分类', action: 'batchPhoto', color: '#059669' }]
+    : []),
+  { name: '扫码添加 / 查重', subname: '使用摄像头扫描商品条码', action: 'scan' },
+  { name: '单件拍照建档', subname: '拍单件商品自动识别名称、条码与分类', action: 'photo' },
   { name: '手动填写商品信息', action: 'manual' },
-];
+]);
 
 function onMoreSheetSelect(item) {
   if (item.action === 'toggleView') viewMode.value = viewMode.value === 'list' ? 'card' : 'list';
@@ -372,7 +382,8 @@ function onMoreSheetSelect(item) {
 }
 
 function onAddSheetSelect(item) {
-  if (item.action === 'scan') openScanner('add');
+  if (item.action === 'batchPhoto') showBatchRecognize.value = true;
+  else if (item.action === 'scan') openScanner('add');
   else if (item.action === 'photo') triggerPhotoAdd();
   else if (item.action === 'manual') openAddPage({ mode: 'add' });
 }
