@@ -204,12 +204,20 @@ app.get('/api/download', (req, res) => {
     const jsonPath = path.join(resolved.full, 'backup.json');
     if (!fs.existsSync(jsonPath)) return res.status(404).json({ code: 1, message: '备份不存在' });
     const data = JSON.parse(fs.readFileSync(jsonPath, 'utf-8'));
+    const normalizedGoods = (data.goodsList || []).map((g) => {
+      const img = g.image || g.imageFileName || '';
+      return {
+        ...g,
+        image: img,
+        imageFileName: img,
+      };
+    });
     res.json({
       code: 0,
       message: '下载成功',
       data: {
         backupName: resolved.safe,
-        goodsList: data.goodsList || [],
+        goodsList: normalizedGoods,
         categories: data.categories || [],
         backupTime: data.serverReceivedTime || '',
       },

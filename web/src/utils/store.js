@@ -53,7 +53,7 @@ export function showToast(message, type = 'info', duration = 2400) {
 }
 
 export function getImageSrc(goods) {
-  const name = normalizeImageName(goods?.image);
+  const name = normalizeImageName(goods?.image || goods?.imageFileName);
   if (!name) return '';
   if (name.startsWith('data:') || name.startsWith('blob:') || name.startsWith('http://') || name.startsWith('https://')) {
     return name;
@@ -384,12 +384,16 @@ export async function loadBackupFromCloud(
     const cloudGoods = Array.isArray(res.data?.goodsList) ? res.data.goodsList : [];
     const cloudCats = Array.isArray(res.data?.categories) ? res.data.categories : [];
 
-    // 规范化图片名为纯文件名，修复历史 NaN 毛利率显示
-    const normalizedCloud = cloudGoods.map((g) => ({
-      ...g,
-      image: normalizeImageName(g.image),
-      customAttrs: Array.isArray(g.customAttrs) ? g.customAttrs : [],
-    }));
+    // 规范化图片名为纯文件名，兼容旧备份的 imageFileName 字段并修复历史 NaN 毛利率显示
+    const normalizedCloud = cloudGoods.map((g) => {
+      const imgName = normalizeImageName(g.image || g.imageFileName);
+      return {
+        ...g,
+        image: imgName,
+        imageFileName: imgName,
+        customAttrs: Array.isArray(g.customAttrs) ? g.customAttrs : [],
+      };
+    });
 
     if (mode === 'replace') {
       store.goodsList = normalizedCloud;
@@ -454,19 +458,23 @@ export async function saveCurrentToCloud({ backupName = store.activeBackup, uplo
     store.progressPercent = 15;
   }
   try {
-    const cleanGoods = store.goodsList.map((g) => ({
-      id: g.id,
-      code: g.code || '',
-      name: g.name || '',
-      price: g.price ?? '',
-      purchasePrice: g.purchasePrice ?? '',
-      profit: g.profit ?? '',
-      profitRate: g.profitRate ?? '',
-      stock: g.stock ?? '',
-      category: g.category || '',
-      customAttrs: Array.isArray(g.customAttrs) ? g.customAttrs : [],
-      image: normalizeImageName(g.image),
-    }));
+    const cleanGoods = store.goodsList.map((g) => {
+      const imgName = normalizeImageName(g.image || g.imageFileName);
+      return {
+        id: g.id,
+        code: g.code || '',
+        name: g.name || '',
+        price: g.price ?? '',
+        purchasePrice: g.purchasePrice ?? '',
+        profit: g.profit ?? '',
+        profitRate: g.profitRate ?? '',
+        stock: g.stock ?? '',
+        category: g.category || '',
+        customAttrs: Array.isArray(g.customAttrs) ? g.customAttrs : [],
+        image: imgName,
+        imageFileName: imgName,
+      };
+    });
 
     await api.uploadBackup(store.apiBase, {
       backupName: name,
