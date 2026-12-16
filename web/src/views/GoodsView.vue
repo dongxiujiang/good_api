@@ -2,15 +2,20 @@
   <div class="page">
     <!-- 顶部统计与快捷操作 -->
     <div class="page-head">
-      <div>
-        <h2 class="page-title">📦 商品库</h2>
+      <div class="page-head-info">
+        <h2 class="page-title">
+          <Package :size="20" class="desktop-only" />
+          <span>商品库</span>
+          <span class="count-pill">{{ store.goodsList.length }}</span>
+        </h2>
         <p class="page-sub">
-          共 <strong>{{ store.goodsList.length }}</strong> 件商品
-          <span v-if="store.activeBackup"> · 当前数据源：<strong>{{ store.activeBackup }}</strong></span>
-          <span v-else> · 本地离线模式</span>
+          <span v-if="store.activeBackup">数据源：<strong>{{ store.activeBackup }}</strong></span>
+          <span v-else>本地离线模式</span>
         </p>
       </div>
-      <div class="head-actions">
+
+      <!-- 桌面端操作组 -->
+      <div class="head-actions desktop-only">
         <select
           v-if="store.backups.length > 0"
           class="select-compact"
@@ -20,12 +25,39 @@
         >
           <option value="" disabled>切换云端数据源</option>
           <option v-for="b in store.backups" :key="b.name" :value="b.name">
-            ☁️ {{ b.name }} ({{ b.count }})
+            {{ b.name }} ({{ b.count }})
           </option>
         </select>
-        <button class="btn btn-outline" @click="triggerPhotoAdd" title="拍照直接添加新商品">📷 拍照添加</button>
-        <button class="btn btn-outline" @click="openScanner('add')" title="扫码快速添加或查找编辑">🔍 扫码添加</button>
-        <button class="btn btn-primary" @click="openAddPage({ mode: 'add' })">＋ 添加商品</button>
+        <button class="btn btn-outline" @click="triggerPhotoAdd" title="拍照直接添加新商品">
+          <Camera :size="15" />
+          <span>拍照添加</span>
+        </button>
+        <button class="btn btn-outline" @click="openScanner('add')" title="扫码快速添加或查找编辑">
+          <ScanBarcode :size="15" />
+          <span>扫码添加</span>
+        </button>
+        <button class="btn btn-primary" @click="openAddPage({ mode: 'add' })">
+          <Plus :size="16" />
+          <span>添加商品</span>
+        </button>
+      </div>
+
+      <!-- 手机端紧凑操作组（数据源 + 更多抽屉） -->
+      <div class="head-actions mobile-only">
+        <select
+          v-if="store.backups.length > 0"
+          class="select-compact mobile-backup-select"
+          :value="store.activeBackup"
+          @change="onSwitchBackup($event.target.value)"
+        >
+          <option v-for="b in store.backups" :key="b.name" :value="b.name">
+            {{ b.name }} ({{ b.count }})
+          </option>
+        </select>
+        <button class="btn-sm more-btn" @click="showMoreSheet = true">
+          <SlidersHorizontal :size="15" />
+          <span>更多</span>
+        </button>
       </div>
     </div>
 
@@ -42,22 +74,30 @@
     <!-- 搜索栏与工具条 -->
     <div class="toolbar card">
       <div class="search-wrap">
-        <input
-          v-model="searchKeyword"
-          type="search"
-          class="input search-input"
-          placeholder="搜索商品名称或条码（支持扫码枪直接扫描回车）"
-          @keyup.enter="onSearchEnter"
-        />
-        <button v-if="searchKeyword" class="btn-sm" @click="searchKeyword = ''">清空</button>
-        <button class="btn btn-outline" @click="openScanner('search')">扫码搜索</button>
+        <div class="search-input-box">
+          <Search :size="16" class="search-lead-icon" />
+          <input
+            v-model="searchKeyword"
+            type="search"
+            class="input search-input-clean"
+            placeholder="搜商品名称或条码"
+            @keyup.enter="onSearchEnter"
+          />
+          <button v-if="searchKeyword" class="icon-clear-btn" @click="searchKeyword = ''" title="清空">
+            <X :size="15" />
+          </button>
+          <button class="icon-scan-btn" @click="openScanner('search')" title="扫码搜索">
+            <ScanBarcode :size="18" />
+          </button>
+        </div>
       </div>
-      <div class="toolbar-right">
+      <div class="toolbar-right desktop-only">
         <button class="btn-sm" @click="showCatModal = true">分类管理</button>
         <button class="btn-sm" @click="onRecalcAll" title="批量重新计算全部商品的利润和毛利率">重算毛利率</button>
         <button class="btn-sm" @click="onExportCsv" title="导出为 Excel 可打开的 CSV 文件">导出 CSV</button>
         <button class="btn-sm btn-danger-outline" @click="onDeleteCategoryGoods">批量删除</button>
-        <div class="view-toggle desktop-only">
+        <div class="view-toggle">
+          <button :class="['toggle-btn', viewMode === 'list' && 'active']" @click="viewMode = 'list'">列表</button>
           <button :class="['toggle-btn', viewMode === 'card' && 'active']" @click="viewMode = 'card'">卡片</button>
           <button :class="['toggle-btn', viewMode === 'table' && 'active']" @click="viewMode = 'table'">表格</button>
         </div>
@@ -95,7 +135,7 @@
 
     <!-- 空状态 -->
     <div v-if="displayList.length === 0" class="empty-box card">
-      <div class="empty-icon">📦</div>
+      <Package :size="40" class="empty-lucide" />
       <p v-if="store.goodsList.length === 0">暂无商品数据，请点击「添加商品」或前往「云备份」拉取旧数据。</p>
       <p v-else>当前分类或搜索条件下没有匹配的商品。</p>
       <div class="row-gap center">
@@ -157,7 +197,44 @@
       </table>
     </div>
 
-    <!-- 卡片视图（手机默认 + 桌面可选） -->
+    <!-- 紧凑横向列表视图（手机默认 Q1=A，支持左滑编辑/删除） -->
+    <div v-else-if="viewMode === 'list'" class="goods-compact-list">
+      <van-swipe-cell v-for="item in displayList" :key="item.id" class="goods-swipe-item">
+        <div class="goods-row-card" @click="editItem(item)">
+          <div class="row-thumb" @click.stop="preview(item)">
+            <img v-if="getImageSrc(item)" :src="getImageSrc(item)" loading="lazy" alt="" />
+            <div v-else class="no-img-sm">无图</div>
+          </div>
+          <div class="row-body">
+            <div class="row-top">
+              <div class="g-name row-title" v-html="highlight(item.name || '未命名')"></div>
+              <span class="tag row-cat">{{ item.category || '未分类' }}</span>
+            </div>
+            <div class="row-code" v-html="highlight(item.code || '无条码')"></div>
+            <div class="row-bottom">
+              <div class="row-prices">
+                <strong class="price-cell">¥{{ formatMoney(item.price) }}</strong>
+                <span class="row-cost">进 ¥{{ formatMoney(item.purchasePrice) }}</span>
+              </div>
+              <div class="row-profit">
+                <span :class="['profit-val', parseFloat(item.profit) < 0 && 'neg']">
+                  +¥{{ formatMoney(item.profit) }}
+                </span>
+                <span class="rate-pill">{{ formatProfitRate(item) }}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <template #right>
+          <div class="swipe-actions">
+            <van-button square type="primary" text="编辑" class="swipe-btn" @click="editItem(item)" />
+            <van-button square type="danger" text="删除" class="swipe-btn" @click="removeItem(item)" />
+          </div>
+        </template>
+      </van-swipe-cell>
+    </div>
+
+    <!-- 卡片视图（双列小卡片 / 桌面多列卡片） -->
     <div v-else class="goods-grid">
       <div v-for="item in displayList" :key="item.id" class="card goods-card">
         <div class="goods-thumb" @click="preview(item)">
@@ -205,6 +282,31 @@
       </div>
     </div>
 
+    <!-- 手机端右下角快捷添加悬浮按钮 -->
+    <button class="fab-add mobile-only" @click="showAddSheet = true" title="快捷添加商品">
+      <Plus :size="24" />
+    </button>
+
+    <!-- 手机端“更多操作”底部抽屉 -->
+    <van-action-sheet
+      v-model:show="showMoreSheet"
+      :actions="moreSheetActions"
+      cancel-text="取消"
+      title="商品库操作"
+      close-on-click-action
+      @select="onMoreSheetSelect"
+    />
+
+    <!-- 手机端快捷添加抽屉 -->
+    <van-action-sheet
+      v-model:show="showAddSheet"
+      :actions="addSheetActions"
+      cancel-text="取消"
+      title="添加商品"
+      close-on-click-action
+      @select="onAddSheetSelect"
+    />
+
     <CategoryModal :open="showCatModal" @close="showCatModal = false" />
     <BarcodeScanner
       :open="scannerOpen"
@@ -217,6 +319,7 @@
 
 <script setup>
 import { ref, computed } from 'vue';
+import { Package, Camera, ScanBarcode, Plus, SlidersHorizontal, Search, X } from 'lucide-vue-next';
 import {
   store,
   getImageSrc,
@@ -229,17 +332,50 @@ import {
   loadBackupFromCloud,
   showToast,
 } from '../utils/store.js';
+import { checkOtaUpdate } from '../utils/ota.js';
 import { formatMoney, formatProfitRate, compressImageFile, exportGoodsToCsv } from '../utils/calc.js';
 import CategoryModal from '../components/CategoryModal.vue';
 import BarcodeScanner from '../components/BarcodeScanner.vue';
 
 const currentCategory = ref('all');
 const searchKeyword = ref('');
-const viewMode = ref(window.innerWidth >= 960 ? 'table' : 'card');
+const viewMode = ref(window.innerWidth >= 960 ? 'table' : 'list');
 const showCatModal = ref(false);
+const showMoreSheet = ref(false);
+const showAddSheet = ref(false);
 const scannerOpen = ref(false);
 const scannerMode = ref('search');
 const photoInput = ref(null);
+
+const moreSheetActions = computed(() => [
+  { name: viewMode.value === 'list' ? '切换为双列卡片视图' : '切换为紧凑列表视图', action: 'toggleView' },
+  { name: '分类管理', action: 'category' },
+  { name: '重算全部毛利率', action: 'recalc' },
+  { name: '导出 CSV 商品清单', action: 'export' },
+  ...(store.isNative ? [{ name: '检查应用热更新', action: 'ota', color: '#059669' }] : []),
+  { name: '批量删除当前分类商品', action: 'batchDelete', color: '#dc2626' },
+]);
+
+const addSheetActions = [
+  { name: '扫码添加 / 查重', subname: '使用摄像头扫描商品条码', action: 'scan', color: '#059669' },
+  { name: '拍照建档', subname: '直接拍摄商品照片录入', action: 'photo' },
+  { name: '手动填写商品信息', action: 'manual' },
+];
+
+function onMoreSheetSelect(item) {
+  if (item.action === 'toggleView') viewMode.value = viewMode.value === 'list' ? 'card' : 'list';
+  else if (item.action === 'category') showCatModal.value = true;
+  else if (item.action === 'recalc') onRecalcAll();
+  else if (item.action === 'export') onExportCsv();
+  else if (item.action === 'ota') checkOtaUpdate({ manual: true });
+  else if (item.action === 'batchDelete') onDeleteCategoryGoods();
+}
+
+function onAddSheetSelect(item) {
+  if (item.action === 'scan') openScanner('add');
+  else if (item.action === 'photo') triggerPhotoAdd();
+  else if (item.action === 'manual') openAddPage({ mode: 'add' });
+}
 
 function countByCat(cat) {
   return store.goodsList.filter((g) => g.category === cat).length;

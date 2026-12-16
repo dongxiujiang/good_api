@@ -1,9 +1,196 @@
 <template>
-  <div class="landing-page">
-    <!-- 顶部栏 -->
+  <!-- 原生安卓端：极简原生登录页，不显示网页官网宣传 -->
+  <div v-if="store.isNative" class="native-auth-page">
+    <div class="native-auth-brand">
+      <img src="/logo.svg" alt="东秀商品管理" class="native-auth-logo" />
+      <h1 class="native-auth-title">东秀商品管理</h1>
+      <p class="native-auth-sub">门店商品 · 扫码收银 · 多端云同步</p>
+    </div>
+
+    <div id="auth-card" class="card auth-card native-auth-card">
+      <div class="auth-tabs">
+        <button :class="['auth-tab', authMode === 'login' && 'active']" @click="switchMode('login')">
+          商家登录
+        </button>
+        <button :class="['auth-tab', authMode === 'register' && 'active']" @click="switchMode('register')">
+          邮箱注册
+        </button>
+        <button :class="['auth-tab', authMode === 'reset' && 'active']" @click="switchMode('reset')">
+          忘记密码
+        </button>
+      </div>
+
+      <!-- 登录表单 -->
+      <form v-if="authMode === 'login'" class="auth-form" @submit.prevent="onLogin">
+        <div class="form-item">
+          <label class="field-label">邮箱 / 手机号 / 用户名</label>
+          <input
+            v-model="loginForm.account"
+            type="text"
+            class="input"
+            placeholder="请输入邮箱、手机号或用户名"
+            autocomplete="username"
+            required
+          />
+        </div>
+        <div class="form-item">
+          <label class="field-label">登录密码</label>
+          <input
+            v-model="loginForm.password"
+            type="password"
+            class="input"
+            placeholder="请输入密码"
+            autocomplete="current-password"
+            required
+          />
+        </div>
+        <button type="submit" class="btn btn-primary btn-lg" style="width: 100%" :disabled="submitting">
+          {{ submitting ? '登录中...' : '登录进入门店' }}
+        </button>
+      </form>
+
+      <!-- 邮箱注册表单 -->
+      <form v-else-if="authMode === 'register'" class="auth-form" @submit.prevent="onRegister">
+        <div class="form-item">
+          <label class="field-label">商家 / 店铺名称</label>
+          <input
+            v-model="regForm.merchantName"
+            type="text"
+            class="input"
+            placeholder="例如：顺鑫便利店"
+            maxlength="20"
+            required
+          />
+        </div>
+        <div class="form-item">
+          <label class="field-label">邮箱地址 <span class="req">*</span></label>
+          <div class="row-gap">
+            <input
+              v-model="regForm.email"
+              type="email"
+              class="input"
+              placeholder="请输入常用邮箱（如 QQ 邮箱）"
+              autocomplete="email"
+              required
+            />
+            <button
+              type="button"
+              class="btn btn-outline"
+              style="white-space: nowrap"
+              :disabled="cooldown > 0 || sendingCode"
+              @click="onSendCode('register')"
+            >
+              {{ cooldown > 0 ? `${cooldown}s` : '获取验证码' }}
+            </button>
+          </div>
+        </div>
+
+        <div v-if="devCodeTip" class="dev-code-box">{{ devCodeTip }}</div>
+
+        <div class="form-item">
+          <label class="field-label">邮箱验证码 <span class="req">*</span></label>
+          <input
+            v-model="regForm.code"
+            type="text"
+            maxlength="6"
+            inputmode="numeric"
+            class="input"
+            placeholder="请输入 6 位邮箱验证码"
+            required
+          />
+        </div>
+
+        <div class="form-item">
+          <label class="field-label">登录密码（至少 6 位） <span class="req">*</span></label>
+          <input
+            v-model="regForm.password"
+            type="password"
+            class="input"
+            placeholder="请设置登录密码"
+            minlength="6"
+            autocomplete="new-password"
+            required
+          />
+        </div>
+
+        <button type="submit" class="btn btn-primary btn-lg" style="width: 100%" :disabled="submitting">
+          {{ submitting ? '注册中...' : '立即注册并创建门店' }}
+        </button>
+      </form>
+
+      <!-- 忘记密码 -->
+      <form v-else class="auth-form" @submit.prevent="onResetPassword">
+        <div class="form-item">
+          <label class="field-label">绑定邮箱 <span class="req">*</span></label>
+          <div class="row-gap">
+            <input
+              v-model="resetForm.email"
+              type="email"
+              class="input"
+              placeholder="请输入已绑定的邮箱地址"
+              autocomplete="email"
+              required
+            />
+            <button
+              type="button"
+              class="btn btn-outline"
+              style="white-space: nowrap"
+              :disabled="cooldown > 0 || sendingCode"
+              @click="onSendCode('reset-password')"
+            >
+              {{ cooldown > 0 ? `${cooldown}s` : '获取验证码' }}
+            </button>
+          </div>
+        </div>
+
+        <div v-if="devCodeTip" class="dev-code-box">{{ devCodeTip }}</div>
+
+        <div class="form-item">
+          <label class="field-label">邮箱验证码 <span class="req">*</span></label>
+          <input
+            v-model="resetForm.code"
+            type="text"
+            maxlength="6"
+            inputmode="numeric"
+            class="input"
+            placeholder="请输入 6 位邮箱验证码"
+            required
+          />
+        </div>
+
+        <div class="form-item">
+          <label class="field-label">设置新密码（至少 6 位） <span class="req">*</span></label>
+          <input
+            v-model="resetForm.newPassword"
+            type="password"
+            class="input"
+            placeholder="请输入新登录密码"
+            minlength="6"
+            autocomplete="new-password"
+            required
+          />
+        </div>
+
+        <button type="submit" class="btn btn-primary btn-lg" style="width: 100%" :disabled="submitting">
+          {{ submitting ? '重置中...' : '确认重置密码' }}
+        </button>
+      </form>
+    </div>
+
+    <div class="native-auth-footer">
+      <button class="btn-text-link" @click="enterOfflineGuestMode">
+        <WifiOff :size="15" />
+        <span>先本地离线使用</span>
+      </button>
+      <span class="muted-sm">v{{ store.appInfo?.version || '2.1.0' }}</span>
+    </div>
+  </div>
+
+  <!-- 网页端：官网介绍 + 下载 + 登录卡片 -->
+  <div v-else class="landing-page">
     <header class="landing-header">
       <div class="brand">
-        <img src="/logo.png" alt="东秀商品管理" class="brand-logo" />
+        <img src="/logo.svg" alt="东秀商品管理" class="brand-logo" />
         <div>
           <div class="brand-title">东秀商品管理</div>
           <div class="brand-sub">多商家 · 多门店 · 网页与安卓双端同步</div>
@@ -15,7 +202,6 @@
       </div>
     </header>
 
-    <!-- 首屏介绍 + 下载 -->
     <section class="hero-section">
       <div class="hero-content">
         <span class="hero-badge">v{{ store.appInfo?.version || '2.1.0' }} · 网页端 + 原生 Android</span>
@@ -25,26 +211,24 @@
         </p>
         <div class="hero-actions">
           <a
-            v-if="!store.isNative && store.appInfo?.available"
+            v-if="store.appInfo?.available"
             :href="apkUrl"
             download="DongxiuStore.apk"
             class="btn btn-primary btn-lg"
           >
-            📱 下载新版安卓 APK（{{ (store.appInfo.size / 1048576).toFixed(1) }} MB）
+            <Smartphone :size="18" />
+            <span>下载新版安卓 APK（{{ (store.appInfo.size / 1048576).toFixed(1) }} MB）</span>
           </a>
           <button class="btn btn-outline btn-lg" @click="openAuth('login')">
-            🔐 登录网页工作台
-          </button>
-          <button v-if="store.isNative" class="btn btn-outline btn-lg" @click="enterOfflineGuestMode">
-            📴 先本地离线使用
+            <Lock :size="17" />
+            <span>登录网页工作台</span>
           </button>
         </div>
-        <p v-if="!store.isNative && store.appInfo?.available" class="muted-sm" style="margin-top: 10px">
+        <p v-if="store.appInfo?.available" class="muted-sm" style="margin-top: 10px">
           Android 6.0 及以上可用 · 更新时间：{{ store.appInfo.updatedAt }}
         </p>
       </div>
 
-      <!-- 右侧直接内嵌登录 / 邮箱注册 / 忘记密码卡片 -->
       <div id="auth-card" class="card auth-card">
         <div class="auth-tabs">
           <button :class="['auth-tab', authMode === 'login' && 'active']" @click="switchMode('login')">
@@ -58,7 +242,6 @@
           </button>
         </div>
 
-        <!-- 登录表单 -->
         <form v-if="authMode === 'login'" class="auth-form" @submit.prevent="onLogin">
           <div class="form-item">
             <label class="field-label">邮箱 / 手机号 / 用户名</label>
@@ -90,7 +273,6 @@
           </p>
         </form>
 
-        <!-- 邮箱注册表单 -->
         <form v-else-if="authMode === 'register'" class="auth-form" @submit.prevent="onRegister">
           <div class="form-item">
             <label class="field-label">商家 / 店铺名称</label>
@@ -126,9 +308,7 @@
             </div>
           </div>
 
-          <div v-if="devCodeTip" class="dev-code-box">
-            {{ devCodeTip }}
-          </div>
+          <div v-if="devCodeTip" class="dev-code-box">{{ devCodeTip }}</div>
 
           <div class="form-item">
             <label class="field-label">邮箱验证码 <span class="req">*</span></label>
@@ -164,7 +344,6 @@
           </p>
         </form>
 
-        <!-- 忘记密码 / 邮箱重置密码表单 -->
         <form v-else class="auth-form" @submit.prevent="onResetPassword">
           <div class="form-item">
             <label class="field-label">绑定邮箱 <span class="req">*</span></label>
@@ -189,9 +368,7 @@
             </div>
           </div>
 
-          <div v-if="devCodeTip" class="dev-code-box">
-            {{ devCodeTip }}
-          </div>
+          <div v-if="devCodeTip" class="dev-code-box">{{ devCodeTip }}</div>
 
           <div class="form-item">
             <label class="field-label">邮箱验证码 <span class="req">*</span></label>
@@ -229,27 +406,26 @@
       </div>
     </section>
 
-    <!-- 核心功能介绍 -->
     <section class="features-section">
       <h2 class="section-heading">核心能力</h2>
       <div class="features-grid">
         <div class="card feature-item">
-          <div class="f-icon">🏪</div>
+          <div class="f-icon-wrap"><Store :size="22" /></div>
           <h3>多商家隔离 &amp; 单商家多门店</h3>
           <p>每个商家拥有独立账号与物理隔离的数据空间；同一商家可一键开设多家分店，支持空白建店或复制总店商品。</p>
         </div>
         <div class="card feature-item">
-          <div class="f-icon">📷</div>
+          <div class="f-icon-wrap"><Camera :size="22" /></div>
           <h3>拍照建档 &amp; 自动算毛利</h3>
           <p>手机拍照自动压缩上传、扫码查重防漏录，自动计算单品利润与毛利率，支持自定义规格属性与分类排序。</p>
         </div>
         <div class="card feature-item">
-          <div class="f-icon">🛒</div>
+          <div class="f-icon-wrap"><ShoppingCart :size="22" /></div>
           <h3>连续扫码收银 &amp; 流水统计</h3>
           <p>支持手机摄像头连续扫码和电脑 USB 扫码枪录入，可临时改价、自动扣减库存，并实时统计当日营业额与毛利。</p>
         </div>
         <div class="card feature-item">
-          <div class="f-icon">☁️</div>
+          <div class="f-icon-wrap"><Cloud :size="22" /></div>
           <h3>离线可用 &amp; 多版本云备份</h3>
           <p>安卓端支持本地离线缓存图文，断网照常查价收银；网页端支持一键切换历史备份、导出 Excel/CSV 清单。</p>
         </div>
@@ -264,6 +440,7 @@
 
 <script setup>
 import { ref, reactive, computed, onBeforeUnmount } from 'vue';
+import { Smartphone, Lock, WifiOff, Store, Camera, ShoppingCart, Cloud } from 'lucide-vue-next';
 import { api } from '../utils/api.js';
 import {
   store,

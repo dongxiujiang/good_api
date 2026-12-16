@@ -76,6 +76,27 @@ function syncBundledApk() {
         fs.renameSync(tmp, targetMeta);
       }
     }
+    const bundledOtaZip = path.join(BUNDLED_DIR, 'web-bundle.zip');
+    if (fs.existsSync(bundledOtaZip)) {
+      const targetOtaZip = path.join(DOWNLOADS_DIR, 'web-bundle.zip');
+      const needOtaZip = !fs.existsSync(targetOtaZip) || sha256File(bundledOtaZip) !== sha256File(targetOtaZip);
+      if (needOtaZip) {
+        const tmp = `${targetOtaZip}.${process.pid}.${Date.now()}.tmp`;
+        fs.copyFileSync(bundledOtaZip, tmp);
+        fs.renameSync(tmp, targetOtaZip);
+        console.log(`[ota] synced bundled web-bundle.zip -> ${targetOtaZip} (${fs.statSync(targetOtaZip).size} bytes)`);
+      }
+    }
+    const bundledOtaMeta = path.join(BUNDLED_DIR, 'ota-meta.json');
+    if (fs.existsSync(bundledOtaMeta)) {
+      const targetOtaMeta = path.join(DOWNLOADS_DIR, 'ota-meta.json');
+      const needOtaMeta = !fs.existsSync(targetOtaMeta) || sha256File(bundledOtaMeta) !== sha256File(targetOtaMeta);
+      if (needOtaMeta) {
+        const tmp = `${targetOtaMeta}.${process.pid}.${Date.now()}.tmp`;
+        fs.copyFileSync(bundledOtaMeta, tmp);
+        fs.renameSync(tmp, targetOtaMeta);
+      }
+    }
   } catch (err) {
     console.error('[apk] syncBundledApk failed:', err.message);
   }
@@ -504,6 +525,29 @@ app.get('/api/app-info', (req, res) => {
       url: '/downloads/DongxiuStore.apk',
       size: stat.size,
       updatedAt: stat.mtime.toLocaleString(),
+    },
+  });
+});
+
+app.get('/api/app-ota/latest', (req, res) => {
+  const otaZipPath = path.join(DOWNLOADS_DIR, 'web-bundle.zip');
+  const otaMeta = readJsonSafe(path.join(DOWNLOADS_DIR, 'ota-meta.json'), {});
+  if (!fs.existsSync(otaZipPath)) {
+    return res.json({ code: 0, data: { available: false } });
+  }
+  const stat = fs.statSync(otaZipPath);
+  res.json({
+    code: 0,
+    data: {
+      available: true,
+      version: otaMeta.version || '2.1.0',
+      nativeVersion: otaMeta.nativeVersion || '2.1.0',
+      commit: otaMeta.commit || '',
+      sha256: otaMeta.sha256 || sha256File(otaZipPath),
+      size: stat.size,
+      url: '/downloads/web-bundle.zip',
+      notes: otaMeta.notes || '',
+      builtAt: otaMeta.builtAt || stat.mtime.toISOString(),
     },
   });
 });

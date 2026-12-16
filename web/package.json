@@ -10,12 +10,15 @@
     "cap:sync": "npx cap sync android"
   },
   "dependencies": {
+    "@capacitor-community/safe-area": "^7.0.0",
     "@capacitor/android": "^7.0.0",
     "@capacitor/app": "^7.0.0",
     "@capacitor/camera": "^7.0.0",
     "@capacitor/core": "^7.0.0",
-    "@capacitor/status-bar": "^7.0.0",
+    "@capgo/capacitor-updater": "^7.53.0",
     "html5-qrcode": "^2.3.8",
+    "lucide-vue-next": "^1.0.0",
+    "vant": "^4.10.2",
     "vue": "^3.5.13"
   },
   "devDependencies": {

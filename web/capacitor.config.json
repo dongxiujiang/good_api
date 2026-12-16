@@ -5,9 +5,18 @@
   "bundledWebRuntime": false,
   "android": {
     "allowMixedContent": true,
-    "backgroundColor": "#f5f6f8"
+    "backgroundColor": "#f7f8fa"
   },
   "server": {
     "androidScheme": "https"
+  },
+  "plugins": {
+    "CapacitorUpdater": {
+      "autoUpdate": false
+    },
+    "SafeArea": {
+      "statusBarStyle": "LIGHT",
+      "navigationBarStyle": "LIGHT"
+    }
   }
 }

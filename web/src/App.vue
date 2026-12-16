@@ -1,124 +1,155 @@
 <template>
-  <div class="app-shell">
-    <!-- 初始化加载中 -->
-    <div v-if="!store.ready" class="init-screen">
-      <img src="/logo.png" alt="" class="brand-logo" style="width: 48px; height: 48px" />
-      <p class="muted-sm">正在加载东秀商品管理...</p>
-    </div>
+  <van-config-provider :theme-vars="vantThemeVars">
+    <div :class="['app-shell', store.isNative && 'is-native']">
+      <!-- 初始化加载中 -->
+      <div v-if="!store.ready" class="init-screen">
+        <img src="/logo.svg" alt="" class="brand-logo" style="width: 56px; height: 56px" />
+        <p class="muted-sm">正在加载东秀商品管理...</p>
+      </div>
 
-    <!-- 未登录（且非安卓离线试用）：默认展示软件介绍 + 下载 + 登录/注册页 -->
-    <LandingView v-else-if="!store.user && !store.offlineGuestMode" />
+      <!-- 未登录（且非安卓离线试用） -->
+      <LandingView v-else-if="!store.user && !store.offlineGuestMode" />
 
-    <!-- 已登录（或安卓离线试用）工作台 -->
-    <template v-else>
-      <header class="top-bar">
-        <div class="brand" @click="store.activeTab = 'goods'">
-          <img src="/logo.png" alt="" class="brand-logo" />
-          <div>
-            <div class="brand-title">{{ store.user?.merchantName || '东秀商品管理' }}</div>
-            <div class="brand-sub">
-              {{ currentStoreName }}
-              <span v-if="store.activeBackup"> · {{ store.activeBackup }}</span>
+      <!-- 已登录（或安卓离线试用）工作台 -->
+      <template v-else>
+        <header class="top-bar">
+          <div class="brand" @click="store.activeTab = 'goods'">
+            <img src="/logo.svg" alt="" class="brand-logo" />
+            <div class="brand-text">
+              <div class="brand-title">{{ store.user?.merchantName || '东秀商品管理' }}</div>
+              <div class="brand-sub">
+                {{ currentStoreName }}
+                <span v-if="store.activeBackup"> · {{ store.activeBackup }}</span>
+              </div>
             </div>
+          </div>
+
+          <!-- 桌面端导航标签 -->
+          <nav class="desktop-nav">
+            <button :class="['nav-btn', store.activeTab === 'goods' && 'active']" @click="store.activeTab = 'goods'">
+              <Package :size="16" />
+              <span>商品库</span>
+            </button>
+            <button :class="['nav-btn', store.activeTab === 'add' && 'active']" @click="openAddPage({ mode: 'add' })">
+              <PlusCircle :size="16" />
+              <span>添加商品</span>
+            </button>
+            <button :class="['nav-btn', store.activeTab === 'settlement' && 'active']" @click="store.activeTab = 'settlement'">
+              <ShoppingCart :size="16" />
+              <span>收银结算</span>
+            </button>
+            <button :class="['nav-btn', store.activeTab === 'backup' && 'active']" @click="store.activeTab = 'backup'">
+              <Cloud :size="16" />
+              <span>云备份</span>
+            </button>
+          </nav>
+
+          <!-- 右侧门店切换 + 账号设置 -->
+          <div class="top-actions">
+            <template v-if="store.user">
+              <!-- 桌面端原生下拉 -->
+              <select
+                class="select-compact store-select desktop-only"
+                :value="store.currentStoreId"
+                title="切换当前门店"
+                @change="onStoreSelect($event.target.value)"
+              >
+                <option v-for="s in store.user.stores" :key="s.id" :value="s.id">
+                  {{ s.name }}
+                </option>
+              </select>
+              <button class="btn-sm desktop-only" title="开设新分店或管理门店" @click="showStoreModal = true">
+                <Store :size="14" />
+                <span>门店</span>
+              </button>
+
+              <!-- 手机端紧凑门店切换按钮 -->
+              <button class="btn-sm mobile-only store-pill-btn" @click="showStoreSheet = true">
+                <Store :size="14" />
+                <span class="store-pill-name">{{ currentStoreName }}</span>
+                <ChevronDown :size="13" />
+              </button>
+
+              <button class="btn-sm account-btn" title="账号与密码设置" @click="showAccountModal = true">
+                <User :size="14" />
+                <span>{{ store.user.username }}</span>
+              </button>
+            </template>
+            <template v-else>
+              <button class="btn-sm btn-primary" @click="store.offlineGuestMode = false">登录云端</button>
+            </template>
+          </div>
+        </header>
+
+        <!-- 同步进度条 -->
+        <div v-if="store.syncing" class="progress-banner">
+          <div class="progress-info">
+            <span>{{ store.progressText || '处理中...' }}</span>
+            <strong>{{ store.progressPercent }}%</strong>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" :style="{ width: `${store.progressPercent}%` }"></div>
           </div>
         </div>
 
-        <!-- 桌面端导航标签 -->
-        <nav class="desktop-nav">
-          <button :class="['nav-btn', store.activeTab === 'goods' && 'active']" @click="store.activeTab = 'goods'">
-            📦 商品库
+        <!-- 主内容区 -->
+        <main class="main-content">
+          <GoodsView v-if="store.activeTab === 'goods'" />
+          <AddEditView v-else-if="store.activeTab === 'add'" />
+          <SettlementView v-else-if="store.activeTab === 'settlement'" />
+          <BackupView v-else-if="store.activeTab === 'backup'" />
+        </main>
+
+        <!-- 移动端原生风格底部导航栏 -->
+        <nav class="bottom-nav">
+          <button :class="['bnav-item', store.activeTab === 'goods' && 'active']" @click="store.activeTab = 'goods'">
+            <Package :size="21" :stroke-width="store.activeTab === 'goods' ? 2.3 : 1.8" />
+            <span>商品</span>
           </button>
-          <button :class="['nav-btn', store.activeTab === 'add' && 'active']" @click="openAddPage({ mode: 'add' })">
-            ➕ 添加商品
+          <button :class="['bnav-item', store.activeTab === 'add' && 'active']" @click="openAddPage({ mode: 'add' })">
+            <PlusCircle :size="21" :stroke-width="store.activeTab === 'add' ? 2.3 : 1.8" />
+            <span>添加</span>
           </button>
-          <button :class="['nav-btn', store.activeTab === 'settlement' && 'active']" @click="store.activeTab = 'settlement'">
-            🛒 收银结算
+          <button :class="['bnav-item', store.activeTab === 'settlement' && 'active']" @click="store.activeTab = 'settlement'">
+            <ShoppingCart :size="21" :stroke-width="store.activeTab === 'settlement' ? 2.3 : 1.8" />
+            <span>结算</span>
           </button>
-          <button :class="['nav-btn', store.activeTab === 'backup' && 'active']" @click="store.activeTab = 'backup'">
-            ☁️ 云备份
+          <button :class="['bnav-item', store.activeTab === 'backup' && 'active']" @click="store.activeTab = 'backup'">
+            <Cloud :size="21" :stroke-width="store.activeTab === 'backup' ? 2.3 : 1.8" />
+            <span>云备份</span>
           </button>
         </nav>
 
-        <!-- 右侧门店切换 + 账号设置 -->
-        <div class="top-actions">
-          <template v-if="store.user">
-            <select
-              class="select-compact store-select"
-              :value="store.currentStoreId"
-              title="切换当前门店"
-              @change="onStoreSelect($event.target.value)"
-            >
-              <option v-for="s in store.user.stores" :key="s.id" :value="s.id">
-                🏪 {{ s.name }}
-              </option>
-            </select>
-            <button class="btn-sm" title="开设新分店或管理门店" @click="showStoreModal = true">门店</button>
-            <button class="btn-sm" title="修改密码、更换手机号或退出" @click="showAccountModal = true">
-              👤 {{ store.user.username }}
-            </button>
-          </template>
-          <template v-else>
-            <button class="btn-sm btn-primary" @click="store.offlineGuestMode = false">登录同步云端</button>
-          </template>
-        </div>
-      </header>
+        <!-- 手机端门店切换 ActionSheet -->
+        <van-action-sheet
+          v-model:show="showStoreSheet"
+          :actions="storeSheetActions"
+          cancel-text="取消"
+          title="切换或管理门店"
+          close-on-click-action
+          @select="onStoreSheetSelect"
+        />
 
-      <!-- 同步进度条 -->
-      <div v-if="store.syncing" class="progress-banner">
-        <div class="progress-info">
-          <span>{{ store.progressText || '处理中...' }}</span>
-          <strong>{{ store.progressPercent }}%</strong>
-        </div>
-        <div class="progress-track">
-          <div class="progress-fill" :style="{ width: `${store.progressPercent}%` }"></div>
-        </div>
+        <StoreModal :open="showStoreModal" @close="showStoreModal = false" />
+        <AccountModal :open="showAccountModal" @close="showAccountModal = false" />
+        <ImagePreview />
+      </template>
+
+      <!-- 全局 Toast -->
+      <div v-if="store.toast.visible" :class="['toast', store.toast.type]">
+        {{ store.toast.message }}
       </div>
-
-      <!-- 主内容区 -->
-      <main class="main-content">
-        <GoodsView v-if="store.activeTab === 'goods'" />
-        <AddEditView v-else-if="store.activeTab === 'add'" />
-        <SettlementView v-else-if="store.activeTab === 'settlement'" />
-        <BackupView v-else-if="store.activeTab === 'backup'" />
-      </main>
-
-      <!-- 移动端底部导航栏 -->
-      <nav class="bottom-nav">
-        <button :class="['bnav-item', store.activeTab === 'goods' && 'active']" @click="store.activeTab = 'goods'">
-          <span class="bnav-icon">📦</span>
-          <span>商品</span>
-        </button>
-        <button :class="['bnav-item', store.activeTab === 'add' && 'active']" @click="openAddPage({ mode: 'add' })">
-          <span class="bnav-icon">➕</span>
-          <span>添加</span>
-        </button>
-        <button :class="['bnav-item', store.activeTab === 'settlement' && 'active']" @click="store.activeTab = 'settlement'">
-          <span class="bnav-icon">🛒</span>
-          <span>结算</span>
-        </button>
-        <button :class="['bnav-item', store.activeTab === 'backup' && 'active']" @click="store.activeTab = 'backup'">
-          <span class="bnav-icon">☁️</span>
-          <span>云备份</span>
-        </button>
-      </nav>
-
-      <StoreModal :open="showStoreModal" @close="showStoreModal = false" />
-      <AccountModal :open="showAccountModal" @close="showAccountModal = false" />
-      <ImagePreview />
-    </template>
-
-    <!-- 全局 Toast -->
-    <div v-if="store.toast.visible" :class="['toast', store.toast.type]">
-      {{ store.toast.message }}
     </div>
-  </div>
+  </van-config-provider>
 </template>
 
 <script setup>
 import { ref, computed, onMounted } from 'vue';
 import { Capacitor } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
+import { Package, PlusCircle, ShoppingCart, Cloud, Store, User, ChevronDown } from 'lucide-vue-next';
 import { store, initStore, openAddPage, getCurrentStore, switchStore } from './utils/store.js';
+import { initOta } from './utils/ota.js';
 import LandingView from './views/LandingView.vue';
 import GoodsView from './views/GoodsView.vue';
 import AddEditView from './views/AddEditView.vue';
@@ -130,22 +161,52 @@ import AccountModal from './components/AccountModal.vue';
 
 const showStoreModal = ref(false);
 const showAccountModal = ref(false);
+const showStoreSheet = ref(false);
+
+const vantThemeVars = {
+  primaryColor: '#059669',
+  successColor: '#059669',
+};
 
 const currentStoreName = computed(() => {
-  if (!store.user) return '纯本地离线模式';
+  if (!store.user) return '离线模式';
   return getCurrentStore()?.name || '默认门店';
+});
+
+const storeSheetActions = computed(() => {
+  const list = (store.user?.stores || []).map((s) => ({
+    name: s.name,
+    subname: s.id === store.currentStoreId ? '当前门店' : '',
+    color: s.id === store.currentStoreId ? '#059669' : '#111827',
+    storeId: s.id,
+  }));
+  list.push({ name: '开设新分店 / 管理门店', color: '#2563eb', action: 'manage' });
+  return list;
 });
 
 async function onStoreSelect(id) {
   await switchStore(id);
 }
 
+async function onStoreSheetSelect(item) {
+  if (item.action === 'manage') {
+    showStoreModal.value = true;
+    return;
+  }
+  if (item.storeId && item.storeId !== store.currentStoreId) {
+    await switchStore(item.storeId);
+  }
+}
+
 onMounted(() => {
   initStore();
+  initOta();
   if (Capacitor.isNativePlatform()) {
     CapApp.addListener('backButton', ({ canGoBack }) => {
       if (store.previewImageUrl) {
         store.previewImageUrl = '';
+      } else if (showStoreSheet.value) {
+        showStoreSheet.value = false;
       } else if (showStoreModal.value) {
         showStoreModal.value = false;
       } else if (showAccountModal.value) {
