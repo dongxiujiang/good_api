@@ -22,6 +22,7 @@ const LEGACY_META_FILE = path.join(DATA_DIR, 'meta.json');
 const LEGACY_SALES_FILE = path.join(DATA_DIR, 'sales.json');
 const MERCHANTS_DIR = path.join(DATA_DIR, 'merchants');
 const DOWNLOADS_DIR = path.join(DATA_DIR, 'downloads');
+const BUNDLED_DIR = path.join(__dirname, 'bundled');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
@@ -31,6 +32,41 @@ const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json');
 [DATA_DIR, LEGACY_BACKUPS_DIR, MERCHANTS_DIR, DOWNLOADS_DIR].forEach((dir) => {
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 });
+
+function sha256File(filePath) {
+  const hash = crypto.createHash('sha256');
+  hash.update(fs.readFileSync(filePath));
+  return hash.digest('hex');
+}
+
+function syncBundledApk() {
+  try {
+    const bundledApk = path.join(BUNDLED_DIR, 'DongxiuStore.apk');
+    if (fs.existsSync(bundledApk)) {
+      const targetApk = path.join(DOWNLOADS_DIR, 'DongxiuStore.apk');
+      const needSync = !fs.existsSync(targetApk) || sha256File(bundledApk) !== sha256File(targetApk);
+      if (needSync) {
+        const tmp = `${targetApk}.${process.pid}.${Date.now()}.tmp`;
+        fs.copyFileSync(bundledApk, tmp);
+        fs.renameSync(tmp, targetApk);
+        console.log(`[apk] synced bundled DongxiuStore.apk -> ${targetApk} (${fs.statSync(targetApk).size} bytes)`);
+      }
+    }
+    const bundledMeta = path.join(BUNDLED_DIR, 'apk-meta.json');
+    if (fs.existsSync(bundledMeta)) {
+      const targetMeta = path.join(DOWNLOADS_DIR, 'apk-meta.json');
+      const needMeta = !fs.existsSync(targetMeta) || sha256File(bundledMeta) !== sha256File(targetMeta);
+      if (needMeta) {
+        const tmp = `${targetMeta}.${process.pid}.${Date.now()}.tmp`;
+        fs.copyFileSync(bundledMeta, tmp);
+        fs.renameSync(tmp, targetMeta);
+      }
+    }
+  } catch (err) {
+    console.error('[apk] syncBundledApk failed:', err.message);
+  }
+}
+syncBundledApk();
 
 // ---------------- 基础工具 ----------------
 function readJsonSafe(filePath, fallback) {
@@ -352,15 +388,19 @@ app.get('/api/health', (req, res) => {
 
 app.get('/api/app-info', (req, res) => {
   const apkPath = path.join(DOWNLOADS_DIR, 'DongxiuStore.apk');
+  const apkMeta = readJsonSafe(path.join(DOWNLOADS_DIR, 'apk-meta.json'), {});
+  const version = apkMeta.version || '2.1.0';
   if (!fs.existsSync(apkPath)) {
-    return res.json({ code: 0, data: { available: false, version: '2.1.0' } });
+    return res.json({ code: 0, data: { available: false, version } });
   }
   const stat = fs.statSync(apkPath);
   res.json({
     code: 0,
     data: {
       available: true,
-      version: '2.1.0',
+      version,
+      buildType: apkMeta.buildType || 'debug',
+      commit: apkMeta.commit || '',
       url: '/downloads/DongxiuStore.apk',
       size: stat.size,
       updatedAt: stat.mtime.toLocaleString(),

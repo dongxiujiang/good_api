@@ -5,18 +5,92 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+  packages: write
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: good-api
 
 jobs:
+  detect-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      build_apk: ${{ steps.filter.outputs.build_apk }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Check whether APK rebuild is needed
+        id: filter
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "build_apk=true" >> "$GITHUB_OUTPUT"
+            echo "Triggered via workflow_dispatch -> rebuild APK"
+            exit 0
+          fi
+
+          if git rev-parse HEAD~1 >/dev/null 2>&1; then
+            CHANGED=$(git diff --name-only HEAD~1 HEAD)
+            echo "Changed files:"
+            echo "$CHANGED"
+            if echo "$CHANGED" | grep -Eq '^(web/|\.github/workflows/build-apk\.yml$|\.github/workflows/build\.yml$)'; then
+              echo "build_apk=true" >> "$GITHUB_OUTPUT"
+              echo "Web/Android/workflow changed -> rebuild APK"
+              exit 0
+            fi
+          else
+            echo "build_apk=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! gh release view latest --json assets --jq '.assets[].name' 2>/dev/null | grep -qx 'DongxiuStore.apk'; then
+            echo "build_apk=true" >> "$GITHUB_OUTPUT"
+            echo "Release 'latest' missing DongxiuStore.apk -> rebuild APK"
+            exit 0
+          fi
+
+          echo "build_apk=false" >> "$GITHUB_OUTPUT"
+          echo "No web/Android changes and latest APK exists -> reuse latest Release APK"
+
+  build-apk:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.build_apk == 'true'
+    uses: ./.github/workflows/build-apk.yml
+    secrets: inherit
+
   build-push:
+    needs: [ detect-changes, build-apk ]
+    if: always() && needs.detect-changes.result == 'success' && (needs.build-apk.result == 'success' || needs.build-apk.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v4
+
+      - name: Download newly built APK artifact
+        if: needs.build-apk.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: DongxiuStore-APK
+          path: bundled-apk
+
+      - name: Reuse latest Release APK when APK build skipped
+        if: needs.build-apk.result == 'skipped'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p bundled-apk
+          gh release download latest -p "DongxiuStore.apk" -D bundled-apk --clobber || true
+          gh release download latest -p "apk-meta.json" -D bundled-apk --clobber || true
+
+      - name: Verify bundled APK files
+        run: ls -lh bundled-apk/
 
       - uses: docker/login-action@v3
         with:

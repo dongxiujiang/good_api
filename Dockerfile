@@ -15,6 +15,7 @@ RUN npm ci --omit=dev
 
 COPY server.js ./
 COPY --from=web-builder /web/dist ./public
+COPY bundled-apk/ ./bundled/
 
 ENV NODE_ENV=production
 ENV NODE_OPTIONS="--max-old-space-size=192"
