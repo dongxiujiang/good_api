@@ -1,0 +1,438 @@
+import { Capacitor, registerPlugin } from '@capacitor/core';
+
+const LocalVision = registerPlugin('LocalVision');
+
+// 包装常见无关警示语 / 标注词（不作为商品主名称）
+const NOISE_PATTERNS = [
+  /本公司提示/,
+  /吸烟有害健康/,
+  /尽早戒烟/,
+  /禁烟场所/,
+  /劝阻青少年/,
+  /未成年人/,
+  /焦油量/,
+  /烟气烟碱/,
+  /一氧化碳/,
+  /烤烟型/,
+  /过滤嘴香烟/,
+  /中国烟草/,
+  /烟草专卖/,
+  /FILTER\s*CIGARETTES?/i,
+  /SMOKING/i,
+  /生产日期/,
+  /保质期/,
+  /配料表?/,
+  /营养成分/,
+  /贮存条件/,
+  /储存方法/,
+  /执行标准/,
+  /食品生产许可/,
+  /SC\d{8,}/i,
+  /图片仅供参考/,
+  /扫码领/,
+  /微信公众号/,
+  /客服热线/,
+  /全国统一/,
+  /合格证/,
+  /条形码/,
+  /^[\d\s\-./:%]+$/,
+];
+
+// 内置便利店/烟酒百货类目词典
+const CATEGORY_KEYWORDS = [
+  {
+    name: '烟',
+    aliases: ['香烟', '卷烟', '烟草'],
+    keywords: [
+      '贵烟', '云烟', '玉溪', '中华', '利群', '黄鹤楼', '芙蓉王', '南京', '苏烟', '红塔山',
+      '白沙', '双喜', '红双喜', '七匹狼', '黄山', '娇子', '泰山', '黄金叶', '红河', '长白山',
+      '真龙', '冬虫夏草', '和天下', '天叶', '细支', '中支', '爆珠', '烤烟', '香烟', '卷烟',
+      '焦油量', '过滤嘴', '烟草', '万宝路', '煊赫门', '雨花石', '大重九', '宽窄', '荷花',
+    ],
+    visualLabels: ['cigarette', 'tobacco'],
+  },
+  {
+    name: '酒',
+    aliases: ['酒水', '白酒', '啤酒', '红酒'],
+    keywords: [
+      '茅台', '五粮液', '剑南春', '泸州老窖', '汾酒', '洋河', '习酒', '郎酒', '国窖', '古井贡',
+      '西凤', '牛栏山', '红星二锅头', '江小白', '劲酒', '董酒', '珍酒', '金沙', '国台',
+      '青岛啤酒', '雪花', '百威', '燕京', '嘉士伯', '乌苏', '喜力', '科罗娜', '哈尔滨啤酒',
+      '白酒', '啤酒', '红酒', '葡萄酒', '黄酒', '米酒', '果酒', '洋酒', '威士忌', '伏特加',
+      '浓香型', '酱香型', '清香型', '原浆', '精酿', '酒精度', '%vol',
+    ],
+    visualLabels: ['wine', 'beer', 'liquor', 'alcohol', 'champagne', 'spirits'],
+  },
+  {
+    name: '饮料',
+    aliases: ['饮品', '水饮', '茶饮'],
+    keywords: [
+      '农夫山泉', '怡宝', '百岁山', '哇哈哈', '娃哈哈', '康师傅', '统一', '可口可乐', '百事可乐',
+      '雪碧', '芬达', '美年达', '七喜', '王老吉', '加多宝', '红牛', '东鹏特饮', '乐虎', '战马',
+      '脉动', '尖叫', '元气森林', '东方树叶', '茶π', '冰红茶', '绿茶', '茉莉蜜茶', '阿萨姆',
+      '椰树', '露露', '六个核桃', '旺仔牛奶', '伊利', '蒙牛', '特仑苏', '安慕希', '纯甄',
+      '营养快线', '爽歪歪', '养乐多', '美汁源', '果粒橙', '冰糖雪梨', '酸梅汤', '苏打水',
+      '矿泉水', '天然水', '纯净水', '果汁', '汽水', '咖啡', '雀巢', '星巴克', '瑞幸', '奶茶',
+      '能量饮料', '功能饮料', '植物蛋白', '酸奶', '纯牛奶',
+    ],
+    visualLabels: ['drink', 'beverage', 'soft drink', 'bottle', 'water', 'juice', 'coffee', 'tea', 'milk', 'soda'],
+  },
+  {
+    name: '零食',
+    aliases: ['休闲食品', '食品', '糖果', '糕点'],
+    keywords: [
+      '乐事', '可比克', '上好佳', '薯片', '薯条', '卫龙', '辣条', '魔芋爽', '亲嘴烧', '旺旺',
+      '雪饼', '仙贝', '奥利奥', '趣多多', '康师傅妙芙', '达利园', '好丽友', '蛋黄派', '盼盼',
+      '三只松鼠', '良品铺子', '洽洽', '瓜子', '花生', '核桃', '开心果', '腰果', '牛肉干',
+      '鸡爪', '凤爪', '鸭脖', '卤蛋', '火腿肠', '双汇', '王中王', '德芙', '士力架', '炫迈',
+      '益达', '绿箭', '口香糖', '大白兔', '阿尔卑斯', '徐福记', '果冻', '喜之郎', '饼干',
+      '威化', '面包', '蛋糕', '巧克力', '糖果', '海苔', '肉松', '锅巴', '豆干', '槟榔', '口味王',
+    ],
+    visualLabels: ['snack', 'food', 'candy', 'chocolate', 'cookie', 'cake', 'bread', 'pastry', 'baked goods'],
+  },
+  {
+    name: '日化',
+    aliases: ['日用', '洗护', '清洁', '百货', '纸品'],
+    keywords: [
+      '清风', '维达', '心相印', '洁柔', '得宝', '抽纸', '卷纸', '卫生纸', '纸巾', '湿巾',
+      '海飞丝', '飘柔', '潘婷', '清扬', '沙宣', '阿道夫', '洗发水', '护发素', '沐浴露', '舒肤佳',
+      '六神', '力士', '多芬', '香皂', '肥皂', '洗手液', '蓝月亮', '立白', '雕牌', '奥妙',
+      '汰渍', '超能', '洗衣液', '洗衣粉', '洗洁精', '白猫', '洁厕灵', '84消毒液', '威露士',
+      '黑人牙膏', '好来', '佳洁士', '高露洁', '云南白药', '冷酸灵', '牙膏', '牙刷', '漱口水',
+      '苏菲', '护舒宝', '七度空间', '卫生巾', '护垫', '杜蕾斯', '杰士邦', '冈本', '避孕套',
+      '垃圾袋', '保鲜膜', '保鲜袋', '一次性杯', '蚊香', '花露水', '电池', '南孚', '打火机',
+    ],
+    visualLabels: ['toiletries', 'cosmetics', 'soap', 'shampoo', 'detergent', 'tissue', 'paper', 'toothbrush'],
+  },
+  {
+    name: '方便速食',
+    aliases: ['速食', '泡面', '方便面'],
+    keywords: [
+      '方便面', '泡面', '桶面', '袋面', '红烧牛肉面', '老坛酸菜', '汤达人', '合味道', '白象',
+      '今麦郎', '螺蛳粉', '酸辣粉', '自热火锅', '自热米饭', '八宝粥', '银鹭', '火鸡面',
+      '挂面', '粉丝', '米粉', '速冻水饺', '汤圆',
+    ],
+    visualLabels: ['noodle', 'instant noodles', 'ramen'],
+  },
+  {
+    name: '粮油调味',
+    aliases: ['调味品', '粮油', '调料'],
+    keywords: [
+      '海天', '李锦记', '千禾', '厨邦', '欣和', '酱油', '生抽', '老抽', '蚝油', '料酒',
+      '陈醋', '米醋', '白醋', '香油', '麻油', '老干妈', '辣椒酱', '豆瓣酱', '郫县', '味精',
+      '鸡精', '太太乐', '十三香', '花椒', '食盐', '白砂糖', '冰糖', '金龙鱼', '福临门', '鲁花',
+      '花生油', '菜籽油', '大豆油', '玉米油', '调和油', '大米', '面粉', '火锅底料',
+    ],
+    visualLabels: ['condiment', 'sauce', 'spice', 'oil'],
+  },
+  {
+    name: '生鲜果蔬',
+    aliases: ['水果', '蔬菜', '生鲜'],
+    keywords: ['苹果', '香蕉', '橙子', '橘子', '西瓜', '葡萄', '草莓', '梨', '桃', '芒果', '鸡蛋', '蔬菜'],
+    visualLabels: ['fruit', 'apple', 'banana', 'orange', 'grape', 'watermelon', 'vegetable', 'tomato', 'egg'],
+  },
+];
+
+const VISUAL_LABEL_ZH = {
+  bottle: '瓶装饮品',
+  drink: '饮料',
+  beverage: '饮品',
+  'soft drink': '碳酸饮料',
+  water: '矿泉水',
+  juice: '果汁',
+  coffee: '咖啡',
+  tea: '茶饮',
+  milk: '牛奶',
+  wine: '红酒',
+  beer: '啤酒',
+  liquor: '酒水',
+  cigarette: '香烟',
+  snack: '零食',
+  candy: '糖果',
+  chocolate: '巧克力',
+  cookie: '饼干',
+  bread: '面包',
+  cake: '蛋糕',
+  fruit: '水果',
+  apple: '苹果',
+  banana: '香蕉',
+  orange: '橙子',
+  vegetable: '蔬菜',
+  soap: '香皂/洗护',
+  shampoo: '洗发水',
+  cosmetics: '日化用品',
+  toiletries: '洗护用品',
+};
+
+export function isLocalVisionSupported() {
+  return Capacitor.isNativePlatform();
+}
+
+async function blobOrUrlToBase64(input) {
+  let blob = input;
+  if (typeof input === 'string') {
+    const resp = await fetch(input);
+    blob = await resp.blob();
+  }
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const maxSide = 1280;
+        let w = img.naturalWidth || img.width;
+        let h = img.naturalHeight || img.height;
+        if (w > maxSide || h > maxSide) {
+          const ratio = Math.min(maxSide / w, maxSide / h);
+          w = Math.round(w * ratio);
+          h = Math.round(h * ratio);
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, w, h);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+        URL.revokeObjectURL(url);
+        resolve(dataUrl);
+      } catch (err) {
+        URL.revokeObjectURL(url);
+        reject(err);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('图片读取失败'));
+    };
+    img.src = url;
+  });
+}
+
+function isNoiseLine(text) {
+  const t = String(text || '').trim();
+  if (t.length < 2) return true;
+  if (t.length > 32) return true;
+  return NOISE_PATTERNS.some((re) => re.test(t));
+}
+
+function cleanTextToken(text) {
+  return String(text || '')
+    .replace(/[®™©·•|｜\[\]【】()（）<>《》]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractAttrs(fullText) {
+  const attrs = [];
+  const seen = new Set();
+  const addAttr = (key, value) => {
+    const v = String(value || '').trim();
+    if (!v || seen.has(`${key}:${v}`)) return;
+    seen.add(`${key}:${v}`);
+    attrs.push({ key, value: v });
+  };
+
+  // 规格（容量/重量/数量）
+  const specMatch = fullText.match(
+    /(\d+(?:\.\d+)?\s*(?:mL|ml|ML|毫升|L|升|kg|KG|千克|g|G|克|斤|两|支|抽|张|片|粒|袋|包|瓶|罐|听|盒))/
+  );
+  if (specMatch) {
+    addAttr('规格', specMatch[1].replace(/\s+/g, ''));
+  }
+
+  // 香烟/包装款式
+  const styleMatch = fullText.match(/(细支|中支|粗支|短支|软盒|硬盒|爆珠|无糖|低糖|原味|冰镇)/);
+  if (styleMatch) {
+    addAttr('款式', styleMatch[1]);
+  }
+
+  // 酒精度数
+  const abvMatch = fullText.match(/(\d+(?:\.\d+)?\s*%\s*vol|\d{2}\s*度)/i);
+  if (abvMatch) {
+    addAttr('度数', abvMatch[1].replace(/\s+/g, ''));
+  }
+
+  return attrs;
+}
+
+function matchExistingCategory(targetName, aliases, storeCategories) {
+  const cats = Array.isArray(storeCategories) ? storeCategories : [];
+  if (!cats.length) return '';
+  const allNames = [targetName, ...(aliases || [])].map((s) => s.toLowerCase());
+  // 1. 精确匹配
+  for (const c of cats) {
+    if (allNames.includes(String(c).trim().toLowerCase())) return c;
+  }
+  // 2. 包含关系匹配（如 "饮品/饮料" 包含 "饮料"）
+  for (const c of cats) {
+    const cl = String(c).trim().toLowerCase();
+    if (allNames.some((n) => cl.includes(n) || n.includes(cl))) return c;
+  }
+  return '';
+}
+
+function classifyGoods({ fullText, lines, labels, storeCategories = [], storeGoodsList = [] }) {
+  const combined = `${fullText || ''}\n${(lines || []).map((l) => l.text).join(' ')}`;
+  const combinedLower = combined.toLowerCase();
+  const labelTexts = (labels || []).map((l) => String(l.text || '').toLowerCase());
+
+  // 第 1 优先级：从当前门店已有商品自学习（匹配品牌词/核心商品名）
+  const learnedScores = new Map();
+  for (const g of storeGoodsList || []) {
+    if (!g?.name || !g?.category) continue;
+    const tokens = cleanTextToken(g.name)
+      .split(/\s+/)
+      .filter((t) => t.length >= 2 && !/^\d+$/.test(t));
+    for (const tok of tokens) {
+      if (combinedLower.includes(tok.toLowerCase())) {
+        const weight = tok.length >= 3 ? 4 : 2.5;
+        learnedScores.set(g.category, (learnedScores.get(g.category) || 0) + weight);
+      }
+    }
+  }
+
+  let bestLearnedCat = '';
+  let bestLearnedScore = 0;
+  for (const [cat, score] of learnedScores.entries()) {
+    if (score > bestLearnedScore) {
+      bestLearnedScore = score;
+      bestLearnedCat = cat;
+    }
+  }
+  if (bestLearnedCat && bestLearnedScore >= 2.5) {
+    const matched = matchExistingCategory(bestLearnedCat, [], storeCategories);
+    if (matched) {
+      return { category: matched, suggestedCategory: '', source: 'store-history' };
+    }
+  }
+
+  // 第 2 优先级：内置便利店类目词典 + 视觉标签打分
+  let bestEntry = null;
+  let bestScore = 0;
+  for (const entry of CATEGORY_KEYWORDS) {
+    let score = 0;
+    for (const kw of entry.keywords) {
+      if (combinedLower.includes(kw.toLowerCase())) {
+        score += kw.length >= 3 ? 3 : 2;
+      }
+    }
+    for (const vl of entry.visualLabels || []) {
+      if (labelTexts.some((t) => t.includes(vl))) {
+        score += 1.2;
+      }
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestEntry = entry;
+    }
+  }
+
+  if (bestEntry && bestScore >= 1.2) {
+    const existing = matchExistingCategory(bestEntry.name, bestEntry.aliases, storeCategories);
+    if (existing) {
+      return { category: existing, suggestedCategory: '', source: 'builtin-dict' };
+    }
+    return { category: '', suggestedCategory: bestEntry.name, source: 'builtin-dict' };
+  }
+
+  return { category: '', suggestedCategory: '', source: 'none' };
+}
+
+function buildNameAndCandidates(rawLines, labels, imageHeight) {
+  const imgH = Math.max(1, Number(imageHeight) || 1000);
+  const scored = [];
+  const seen = new Set();
+
+  for (const line of rawLines || []) {
+    const cleaned = cleanTextToken(line.text);
+    if (!cleaned || isNoiseLine(cleaned)) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    const h = Number(line.height) || 20;
+    const topRatio = Math.max(0, Math.min(1, (Number(line.top) || 0) / imgH));
+    const hasChinese = /[\u4e00-\u9fa5]/.test(cleaned);
+    // 字号越大、含中文、长度在 2~14 字、位置偏中上者得分最高
+    const lenBonus = cleaned.length >= 2 && cleaned.length <= 14 ? 1.25 : 0.85;
+    const langBonus = hasChinese ? 1.35 : 0.8;
+    const posBonus = topRatio >= 0.08 && topRatio <= 0.72 ? 1.15 : 0.9;
+    const score = h * lenBonus * langBonus * posBonus;
+    scored.push({ text: cleaned, score, height: h, top: Number(line.top) || 0 });
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+
+  const candidates = scored.slice(0, 8).map((s) => s.text);
+  let name = '';
+  if (scored.length >= 2) {
+    // 若第 1、2 名字号接近且较短（如 品牌 + 品名），自动拼接
+    const first = scored[0];
+    const second = scored[1];
+    if (
+      first.text.length <= 6 &&
+      second.text.length <= 8 &&
+      second.score >= first.score * 0.55 &&
+      !first.text.includes(second.text) &&
+      !second.text.includes(first.text)
+    ) {
+      const ordered = first.top <= second.top ? [first.text, second.text] : [second.text, first.text];
+      name = ordered.join(' ');
+    } else {
+      name = first.text;
+    }
+  } else if (scored.length === 1) {
+    name = scored[0].text;
+  }
+
+  // 如果完全没识别到有效文字，使用视觉标签中文兜底
+  if (!name && Array.isArray(labels) && labels.length > 0) {
+    for (const l of labels) {
+      const zh = VISUAL_LABEL_ZH[String(l.text || '').toLowerCase()];
+      if (zh) {
+        name = zh;
+        if (!candidates.includes(zh)) candidates.push(zh);
+        break;
+      }
+    }
+  }
+
+  return { name, candidates };
+}
+
+export async function recognizeGoodsLocally(blobOrUrl, { storeCategories = [], storeGoodsList = [] } = {}) {
+  if (!Capacitor.isNativePlatform()) {
+    throw new Error('端侧离线识图仅在安卓客户端可用');
+  }
+  const base64 = await blobOrUrlToBase64(blobOrUrl);
+  const raw = await LocalVision.analyzeImage({ base64 });
+
+  const lines = Array.isArray(raw?.lines) ? raw.lines : [];
+  const fullText = String(raw?.fullText || '');
+  const barcodes = Array.isArray(raw?.barcodes) ? raw.barcodes : [];
+  const labels = Array.isArray(raw?.labels) ? raw.labels : [];
+
+  const { name, candidates } = buildNameAndCandidates(lines, labels, raw?.imageHeight);
+  const attrs = extractAttrs(fullText);
+  const barcode =
+    barcodes.find((b) => /^\d{8,14}$/.test(b)) || barcodes[0] || '';
+  const { category, suggestedCategory, source } = classifyGoods({
+    fullText,
+    lines,
+    labels,
+    storeCategories,
+    storeGoodsList,
+  });
+
+  return {
+    name,
+    candidates,
+    category,
+    suggestedCategory,
+    categorySource: source,
+    barcode,
+    attrs,
+    labels: labels.slice(0, 5),
+    rawLineCount: lines.length,
+  };
+}

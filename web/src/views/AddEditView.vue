@@ -23,7 +23,66 @@
         <div class="photo-actions">
           <button class="btn btn-outline" @click="takeNativeOrFilePhoto('camera')">📷 拍照</button>
           <button class="btn btn-outline" @click="takeNativeOrFilePhoto('gallery')">🖼️ 相册选择</button>
+          <button
+            v-if="canLocalVision && previewSrc"
+            type="button"
+            class="btn btn-primary"
+            :disabled="recognizing"
+            @click="runLocalRecognition({ force: true })"
+          >
+            <Sparkles :size="15" />
+            <span>{{ recognizing ? '识别中...' : 'AI 识别商品' }}</span>
+          </button>
           <button v-if="previewSrc" class="btn btn-danger-outline" @click="onRemovePhoto">删除图片</button>
+        </div>
+
+        <!-- 本地离线识图结果与快捷候选词条 -->
+        <div v-if="recognizing" class="vision-panel">
+          <div class="vision-status">正在使用本地内置模型识别商品文字、条码与分类...</div>
+        </div>
+        <div v-else-if="visionResult" class="vision-panel">
+          <div class="vision-head">
+            <span class="vision-badge">
+              <Sparkles :size="13" />
+              <span>离线识图完成</span>
+            </span>
+            <span class="muted-sm">
+              <template v-if="visionResult.category">已匹配分类「{{ visionResult.category }}」</template>
+              <template v-else-if="visionResult.suggestedCategory">未命中现有分类</template>
+              <template v-else>点击下方词条可快速填入商品名</template>
+            </span>
+          </div>
+
+          <div v-if="visionResult.candidates?.length" class="vision-chips">
+            <button
+              v-for="(cand, idx) in visionResult.candidates"
+              :key="idx"
+              type="button"
+              :class="['vision-chip', form.name === cand && 'active']"
+              @click="applyCandidateName(cand)"
+            >
+              {{ cand }}
+            </button>
+            <button
+              v-if="visionResult.candidates.length > 1"
+              type="button"
+              class="vision-chip vision-chip-append"
+              @click="toggleAppendMode"
+            >
+              {{ appendNameMode ? '✓ 拼接模式' : '＋ 拼接词条' }}
+            </button>
+          </div>
+
+          <div v-if="visionResult.suggestedCategory && !store.categories.includes(visionResult.suggestedCategory)" class="vision-suggest-row">
+            <span class="muted-sm">建议分类：<strong>{{ visionResult.suggestedCategory }}</strong></span>
+            <button
+              type="button"
+              class="btn-sm btn-primary"
+              @click="createAndSelectSuggestedCategory(visionResult.suggestedCategory)"
+            >
+              ＋ 新建并选中
+            </button>
+          </div>
         </div>
         <input
           ref="cameraInput"
@@ -155,6 +214,9 @@
         <span class="muted-sm">{{ autoSaveStatus }}</span>
         <div class="row-gap">
           <button class="btn btn-outline" @click="goBack">取消</button>
+          <button v-if="!isEdit" type="button" class="btn btn-outline" @click="onSaveAndNextPhoto">
+            📷 保存并连拍下一件
+          </button>
           <button class="btn btn-primary" @click="onManualSave">💾 保存并返回</button>
         </div>
       </div>
@@ -173,15 +235,18 @@
 import { reactive, ref, computed, watch, onMounted, onBeforeUnmount } from 'vue';
 import { Capacitor } from '@capacitor/core';
 import { Camera, CameraResultType, CameraSource } from '@capacitor/camera';
+import { Sparkles } from 'lucide-vue-next';
 import {
   store,
   upsertGoods,
   findGoodsByCode,
   getImageSrc,
   openImagePreview,
+  saveCategoriesList,
   showToast,
 } from '../utils/store.js';
 import { computeProfit, formatProfitRate, compressImageFile } from '../utils/calc.js';
+import { isLocalVisionSupported, recognizeGoodsLocally } from '../utils/localVision.js';
 import BarcodeScanner from '../components/BarcodeScanner.vue';
 
 const form = reactive({
@@ -204,6 +269,10 @@ const duplicateTip = ref('');
 const scannerOpen = ref(false);
 const cameraInput = ref(null);
 const galleryInput = ref(null);
+const canLocalVision = isLocalVisionSupported();
+const recognizing = ref(false);
+const visionResult = ref(null);
+const appendNameMode = ref(false);
 
 let autoSaveTimer = null;
 
@@ -225,6 +294,8 @@ function initForm() {
   }
   pendingImageBlob.value = null;
   duplicateTip.value = '';
+  visionResult.value = null;
+  appendNameMode.value = false;
 
   const ctx = store.editContext || { mode: 'add' };
   if (ctx.mode === 'edit' && ctx.id) {
@@ -260,6 +331,9 @@ function initForm() {
     if (ctx.imageBlob) {
       pendingImageBlob.value = ctx.imageBlob;
       pendingImageUrl.value = URL.createObjectURL(ctx.imageBlob);
+      if (canLocalVision) {
+        setTimeout(() => runLocalRecognition({ force: false }), 120);
+      }
     }
     autoSaveStatus.value = '输入商品名称后将自动保存';
   }
@@ -315,6 +389,94 @@ async function onManualSave() {
   if (ok) {
     goBack();
   }
+}
+
+async function onSaveAndNextPhoto() {
+  clearTimeout(autoSaveTimer);
+  const ok = await doSave({ silent: false });
+  if (!ok) return;
+  store.editContext = { mode: 'add', ts: Date.now() };
+  initForm();
+  setTimeout(() => {
+    takeNativeOrFilePhoto('camera');
+  }, 150);
+}
+
+async function runLocalRecognition({ force = false } = {}) {
+  if (!canLocalVision || recognizing.value) return;
+  const target = pendingImageBlob.value || previewSrc.value;
+  if (!target) return;
+  recognizing.value = true;
+  try {
+    const res = await recognizeGoodsLocally(target, {
+      storeCategories: store.categories,
+      storeGoodsList: store.goodsList,
+    });
+    visionResult.value = res;
+    appendNameMode.value = false;
+
+    if (res.name && (force || !form.name.trim())) {
+      form.name = res.name;
+    }
+    if (res.category && (force || !isEdit.value)) {
+      form.category = res.category;
+    }
+    if (res.barcode && (force || !form.code.trim())) {
+      form.code = res.barcode;
+      checkDuplicateCode();
+    }
+    if (Array.isArray(res.attrs) && res.attrs.length > 0) {
+      for (const a of res.attrs) {
+        const exists = form.customAttrs.some((x) => x.key === a.key && x.value === a.value);
+        if (!exists) {
+          form.customAttrs.push({ key: a.key, value: a.value });
+        }
+      }
+    }
+
+    if (res.name || res.category || res.barcode) {
+      const tipParts = [];
+      if (res.name) tipParts.push(res.name);
+      if (res.category) tipParts.push(`分类：${res.category}`);
+      showToast(`已识别：${tipParts.join(' · ')}`, 'success', 3000);
+    } else {
+      showToast('未识别出清晰商品文字，请手动填写或换角度重拍', 'info');
+    }
+  } catch (err) {
+    if (force) {
+      showToast(`本地识图失败：${err?.message || '请重试'}`, 'error');
+    }
+  } finally {
+    recognizing.value = false;
+  }
+}
+
+function applyCandidateName(cand) {
+  if (!cand) return;
+  if (appendNameMode.value && form.name.trim() && !form.name.includes(cand)) {
+    form.name = `${form.name.trim()} ${cand}`;
+  } else {
+    form.name = cand;
+  }
+}
+
+function toggleAppendMode() {
+  appendNameMode.value = !appendNameMode.value;
+  showToast(appendNameMode.value ? '已开启拼接模式：点击词条将追加到商品名末尾' : '已切回替换模式', 'info', 1800);
+}
+
+async function createAndSelectSuggestedCategory(catName) {
+  const clean = String(catName || '').trim();
+  if (!clean) return;
+  if (!store.categories.includes(clean)) {
+    await saveCategoriesList([...store.categories, clean]);
+  }
+  form.category = clean;
+  if (visionResult.value) {
+    visionResult.value.category = clean;
+    visionResult.value.suggestedCategory = '';
+  }
+  showToast(`已新建并选中分类「${clean}」`, 'success');
 }
 
 function goBack() {
@@ -378,6 +540,9 @@ async function applyNewImageBlob(fileOrBlob) {
       await doSave({ silent: true });
     }
     showToast('图片已压缩并就绪', 'success');
+    if (canLocalVision && !form.name.trim()) {
+      runLocalRecognition({ force: false });
+    }
   } catch (err) {
     showToast('图片处理失败：' + err.message, 'error');
   }

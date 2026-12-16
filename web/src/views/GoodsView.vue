@@ -358,7 +358,7 @@ const moreSheetActions = computed(() => [
 
 const addSheetActions = [
   { name: '扫码添加 / 查重', subname: '使用摄像头扫描商品条码', action: 'scan', color: '#059669' },
-  { name: '拍照建档', subname: '直接拍摄商品照片录入', action: 'photo' },
+  { name: '拍照识别建档', subname: '拍照自动识别商品名、条码并匹配分类', action: 'photo' },
   { name: '手动填写商品信息', action: 'manual' },
 ];
 
