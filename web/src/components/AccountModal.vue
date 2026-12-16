@@ -16,6 +16,49 @@
           </div>
         </div>
 
+        <!-- 安卓端指纹快捷登录管理 -->
+        <div v-if="store.isNative && bio.supported" class="biometric-box">
+          <div class="biometric-box-head">
+            <div class="biometric-box-title">
+              <Fingerprint :size="16" />
+              <span>指纹快捷登录</span>
+            </div>
+            <span :class="['bio-pill', bio.saved ? 'on' : 'off']">
+              {{ bio.saved ? '已绑定' : '未绑定' }}
+            </span>
+          </div>
+          <template v-if="bio.saved">
+            <div class="muted-sm" style="margin: 6px 0 8px">
+              已绑定账号：{{ bio.meta?.username || bio.meta?.account }}（断网时也可刷指纹进入离线模式）
+            </div>
+            <button type="button" class="btn btn-outline btn-sm" :disabled="bioBusy" @click="onUnbindBiometric">
+              解除指纹绑定
+            </button>
+          </template>
+          <template v-else>
+            <div class="muted-sm" style="margin: 6px 0 8px">
+              输入当前登录密码并验证指纹后，下次可一键指纹登录或离线解锁。
+            </div>
+            <div class="row-gap">
+              <input
+                v-model="bioPassword"
+                type="password"
+                class="input"
+                placeholder="输入当前登录密码"
+              />
+              <button
+                type="button"
+                class="btn btn-primary"
+                style="white-space: nowrap"
+                :disabled="bioBusy || !bioPassword"
+                @click="onBindBiometric"
+              >
+                {{ bioBusy ? '绑定中...' : '绑定指纹' }}
+              </button>
+            </div>
+          </template>
+        </div>
+
         <div class="auth-tabs" style="margin: 14px 0">
           <button :class="['auth-tab', tab === 'email' && 'active']" @click="switchTab('email')">绑定 / 更换邮箱</button>
           <button :class="['auth-tab', tab === 'pwd' && 'active']" @click="switchTab('pwd')">修改密码</button>
@@ -111,14 +154,76 @@
 </template>
 
 <script setup>
-import { ref, reactive, onBeforeUnmount } from 'vue';
+import { ref, reactive, watch, onBeforeUnmount } from 'vue';
+import { Fingerprint } from 'lucide-vue-next';
 import { api } from '../utils/api.js';
 import { store, logoutAccount, showToast } from '../utils/store.js';
+import { checkBiometricStatus, bindBiometricLogin, unbindBiometricLogin } from '../utils/biometric.js';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
-defineProps({ open: Boolean });
+const props = defineProps({ open: Boolean });
 const emit = defineEmits(['close']);
+
+const bio = reactive({ supported: false, saved: false, meta: null });
+const bioPassword = ref('');
+const bioBusy = ref(false);
+
+async function refreshBiometric() {
+  if (!store.isNative) return;
+  const st = await checkBiometricStatus();
+  bio.supported = st.supported;
+  bio.saved = st.saved;
+  bio.meta = st.meta;
+}
+
+watch(
+  () => props.open,
+  (val) => {
+    if (val) {
+      bioPassword.value = '';
+      refreshBiometric();
+    }
+  },
+  { immediate: true }
+);
+
+async function onBindBiometric() {
+  if (!bioPassword.value) return;
+  bioBusy.value = true;
+  try {
+    const account = store.lastAccount || store.user?.email || store.user?.username || '';
+    // 先验证密码是否正确（有网时校验）
+    if (store.serverOnline) {
+      await api.login(store.apiBase, { account, password: bioPassword.value });
+    }
+    await bindBiometricLogin({
+      account,
+      password: bioPassword.value,
+      user: store.user,
+      currentStoreId: store.currentStoreId,
+    });
+    bioPassword.value = '';
+    await refreshBiometric();
+    showToast('已成功绑定指纹快捷登录', 'success');
+  } catch (err) {
+    const msg = err?.message || '指纹绑定失败';
+    if (!/cancel|取消/i.test(msg)) showToast(msg, 'error');
+  } finally {
+    bioBusy.value = false;
+  }
+}
+
+async function onUnbindBiometric() {
+  bioBusy.value = true;
+  try {
+    await unbindBiometricLogin();
+    await refreshBiometric();
+    showToast('已解除指纹绑定', 'info');
+  } finally {
+    bioBusy.value = false;
+  }
+}
 
 const tab = ref('email');
 const pwdMode = ref('old');

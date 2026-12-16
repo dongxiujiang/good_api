@@ -3,6 +3,10 @@ import { Capacitor } from '@capacitor/core';
 import { api, getDefaultApiBase } from './api.js';
 import { kvGet, kvSet, saveLocalImage, getLocalImage, deleteLocalImage, renameLocalImage } from './db.js';
 import {
+  updateBiometricUserSnapshot,
+  verifyAndReadBiometricCredentials,
+} from './biometric.js';
+import {
   DEFAULT_CATEGORIES,
   computeProfit,
   generateGoodsId,
@@ -22,6 +26,7 @@ export const store = reactive({
   // 商家账号与多门店状态
   user: null,
   token: '',
+  lastAccount: typeof localStorage !== 'undefined' ? localStorage.getItem('dx_last_account') || '' : '',
   currentStoreId: '',
   offlineGuestMode: false, // 仅安卓端未登录时可显式进入纯本地离线模式
 
@@ -116,13 +121,23 @@ export async function setLocalImageCache(name, blob) {
 }
 
 async function persistGlobalSettings() {
+  if (typeof localStorage !== 'undefined' && store.lastAccount) {
+    try {
+      localStorage.setItem('dx_last_account', store.lastAccount);
+    } catch {}
+  }
   await kvSet('global_settings_v21', {
     apiBase: store.apiBase,
     token: store.token,
+    lastAccount: store.lastAccount,
+    cachedUser: store.user ? JSON.parse(JSON.stringify(store.user)) : null,
     currentStoreId: store.currentStoreId,
     autoCloudSave: store.autoCloudSave,
     deductStockOnSale: store.deductStockOnSale,
   });
+  if (store.user) {
+    updateBiometricUserSnapshot(store.user, store.currentStoreId);
+  }
 }
 
 async function persistScopedData() {
@@ -156,6 +171,8 @@ function scheduleCloudSave() {
   }, 800);
 }
 
+let onlineListenerBound = false;
+
 export async function initStore() {
   const saved = await kvGet('global_settings_v21', null);
   if (saved) {
@@ -163,9 +180,18 @@ export async function initStore() {
       store.apiBase = saved.apiBase;
     }
     if (typeof saved.token === 'string') store.token = saved.token;
+    if (typeof saved.lastAccount === 'string' && saved.lastAccount) {
+      store.lastAccount = saved.lastAccount;
+    }
     if (typeof saved.currentStoreId === 'string') store.currentStoreId = saved.currentStoreId;
     if (typeof saved.autoCloudSave === 'boolean') store.autoCloudSave = saved.autoCloudSave;
     if (typeof saved.deductStockOnSale === 'boolean') store.deductStockOnSale = saved.deductStockOnSale;
+    // 断网兜底：先从本地缓存恢复已登录账号与本地商品数据，避免没网时掉登录或看不到商品
+    if (saved.cachedUser && store.token) {
+      store.user = saved.cachedUser;
+      ensureValidCurrentStore();
+      await loadScopedLocalData();
+    }
   }
 
   // 拉取服务器健康状态、APK 信息与登录会话
@@ -180,16 +206,36 @@ export async function initStore() {
     if (meRes.data?.authenticated && meRes.data?.user) {
       store.user = meRes.data.user;
       if (meRes.data.token) store.token = meRes.data.token;
+      if (!store.lastAccount) {
+        store.lastAccount = store.user.email || store.user.username || '';
+      }
       ensureValidCurrentStore();
       await loadScopedLocalData();
-      await refreshServerState({ autoLoadWebBackup: !store.isNative });
-    } else {
+      await persistGlobalSettings();
+      await refreshServerState({ autoLoadWebBackup: !store.isNative || store.goodsList.length === 0 });
+    } else if (meRes.data?.authenticated === false) {
+      // 仅在服务端明确返回未登录/会话失效时清除登录态，保留 lastAccount
       store.user = null;
       store.token = '';
       await persistGlobalSettings();
     }
-  } catch {
-    store.serverOnline = false;
+  } catch (err) {
+    if (err?.status === 401) {
+      store.user = null;
+      store.token = '';
+      await persistGlobalSettings();
+    } else {
+      store.serverOnline = false;
+    }
+  }
+
+  if (!onlineListenerBound && typeof window !== 'undefined') {
+    onlineListenerBound = true;
+    window.addEventListener('online', () => {
+      if (store.user && !store.serverOnline) {
+        refreshServerState({ autoLoadWebBackup: false }).catch(() => {});
+      }
+    });
   }
 
   store.ready = true;
@@ -207,9 +253,11 @@ function ensureValidCurrentStore() {
 }
 
 export async function loginWithAccount({ account, password }) {
-  const res = await api.login(store.apiBase, { account, password });
+  const trimmedAccount = String(account || '').trim();
+  const res = await api.login(store.apiBase, { account: trimmedAccount, password });
   store.user = res.data.user;
   store.token = res.data.token;
+  store.lastAccount = trimmedAccount || store.user?.email || store.user?.username || '';
   store.offlineGuestMode = false;
   store.serverOnline = true;
   ensureValidCurrentStore();
@@ -220,10 +268,39 @@ export async function loginWithAccount({ account, password }) {
   showToast(`欢迎回来，${store.user.merchantName}`, 'success');
 }
 
+export async function loginWithBiometric() {
+  const { account, password, meta } = await verifyAndReadBiometricCredentials();
+  store.lastAccount = account;
+  try {
+    await loginWithAccount({ account, password });
+    return { offline: false };
+  } catch (err) {
+    // 明确账号密码错误时，提示重新密码登录
+    if (err?.status === 400 || err?.status === 401 || err?.status === 403) {
+      throw new Error(err.message || '账号密码已变更，请用密码重新登录后重新绑定指纹');
+    }
+    // 断网 / 超时：使用本地缓存快照直接解锁离线查看商品
+    if (meta?.userSnapshot) {
+      store.user = meta.userSnapshot;
+      if (meta.currentStoreId) store.currentStoreId = meta.currentStoreId;
+      store.offlineGuestMode = false;
+      store.serverOnline = false;
+      ensureValidCurrentStore();
+      store.activeTab = 'goods';
+      await loadScopedLocalData();
+      await persistGlobalSettings();
+      showToast('当前离线，已通过指纹解锁本地缓存商品', 'info', 3200);
+      return { offline: true };
+    }
+    throw new Error('当前无网络连接，请先在有网环境下登录一次以缓存商品数据');
+  }
+}
+
 export async function registerWithEmail({ email, code, password, merchantName, username }) {
   const res = await api.register(store.apiBase, { email, code, password, merchantName, username });
   store.user = res.data.user;
   store.token = res.data.token;
+  store.lastAccount = email || store.user?.username || '';
   store.offlineGuestMode = false;
   store.serverOnline = true;
   ensureValidCurrentStore();
@@ -291,6 +368,7 @@ export async function toggleStoreShare(storeId, enabled) {
   const res = await api.shareStore(store.apiBase, store.token, { storeId, enabled });
   if (store.user && res.data?.stores) {
     store.user.stores = res.data.stores;
+    await persistGlobalSettings();
   }
   showToast(res.message || (enabled ? '已开启分享' : '已关闭分享'), 'success');
   return res.data;

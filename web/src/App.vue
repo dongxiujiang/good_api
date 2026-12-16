@@ -1,6 +1,12 @@
 <template>
   <van-config-provider :theme-vars="vantThemeVars">
-    <PublicShopView v-if="publicShareCode" :share-code="publicShareCode" />
+    <PublicShopView
+      v-if="publicShareCode"
+      ref="publicShopRef"
+      :share-code="publicShareCode"
+      :can-go-back="canGoBackFromShop"
+      @exit-preview="exitPublicShop"
+    />
     <div v-else :class="['app-shell', store.isNative && 'is-native']">
       <!-- 初始化加载中 -->
       <div v-if="!store.ready" class="init-screen">
@@ -86,6 +92,12 @@
           </div>
         </header>
 
+        <!-- 离线模式轻提示条 -->
+        <div v-if="store.user && !store.serverOnline" class="offline-banner">
+          <span>当前离线，正在展示本地缓存商品（联网后自动同步）</span>
+          <button type="button" class="offline-retry-btn" @click="onRetryOnline">重连</button>
+        </div>
+
         <!-- 同步进度条 -->
         <div v-if="store.syncing" class="progress-banner">
           <div class="progress-info">
@@ -154,7 +166,7 @@ import { ref, computed, onMounted } from 'vue';
 import { Capacitor } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
 import { Package, PlusCircle, ShoppingCart, Cloud, Store, User, ChevronDown, Share2 } from 'lucide-vue-next';
-import { store, initStore, openAddPage, getCurrentStore, switchStore } from './utils/store.js';
+import { store, initStore, openAddPage, getCurrentStore, switchStore, refreshServerState, showToast } from './utils/store.js';
 import { initOta } from './utils/ota.js';
 import PublicShopView from './views/PublicShopView.vue';
 import LandingView from './views/LandingView.vue';
@@ -171,20 +183,59 @@ const showStoreModal = ref(false);
 const showShareModal = ref(false);
 const showAccountModal = ref(false);
 const showStoreSheet = ref(false);
+const publicShopRef = ref(null);
 
-function parsePublicShareCode() {
-  if (typeof window === 'undefined') return '';
-  const m = window.location.hash.match(/^#\/shop\/([a-zA-Z0-9_-]{4,32})/);
-  if (m) return m[1];
-  const sp = new URLSearchParams(window.location.search).get('shop') || '';
-  return /^[a-zA-Z0-9_-]{4,32}$/.test(sp) ? sp : '';
+function parsePublicShareRoute() {
+  if (typeof window === 'undefined') return { code: '', preview: false };
+  const hash = window.location.hash || '';
+  const m = hash.match(/^#\/shop\/([a-zA-Z0-9_-]{4,32})(?:\?(.*))?$/);
+  if (m) {
+    const qs = new URLSearchParams(m[2] || '');
+    return { code: m[1], preview: qs.get('preview') === '1' };
+  }
+  const sp = new URLSearchParams(window.location.search);
+  const code = sp.get('shop') || '';
+  return /^[a-zA-Z0-9_-]{4,32}$/.test(code) ? { code, preview: sp.get('preview') === '1' } : { code: '', preview: false };
 }
 
-const publicShareCode = ref(parsePublicShareCode());
+const initialRoute = parsePublicShareRoute();
+const publicShareCode = ref(initialRoute.code);
+const isPreviewShop = ref(initialRoute.preview);
+const canGoBackFromShop = computed(() => Boolean(isPreviewShop.value || store.isNative));
+
 if (typeof window !== 'undefined') {
   window.addEventListener('hashchange', () => {
-    publicShareCode.value = parsePublicShareCode();
+    const next = parsePublicShareRoute();
+    publicShareCode.value = next.code;
+    isPreviewShop.value = next.preview;
+    if (!next.code && !store.ready) {
+      initStore();
+      initOta();
+    }
   });
+}
+
+function exitPublicShop() {
+  publicShareCode.value = '';
+  isPreviewShop.value = false;
+  if (typeof window !== 'undefined') {
+    if (window.location.hash.startsWith('#/shop/')) {
+      window.location.hash = '';
+    }
+  }
+  if (!store.ready) {
+    initStore();
+    initOta();
+  }
+}
+
+async function onRetryOnline() {
+  await refreshServerState({ autoLoadWebBackup: false });
+  if (store.serverOnline) {
+    showToast('已重新连接云端服务', 'success');
+  } else {
+    showToast('仍处于离线状态，请检查网络', 'info');
+  }
 }
 
 const vantThemeVars = {
@@ -234,6 +285,11 @@ onMounted(() => {
   }
   if (Capacitor.isNativePlatform()) {
     CapApp.addListener('backButton', ({ canGoBack }) => {
+      if (publicShareCode.value) {
+        if (publicShopRef.value?.closeImagePreviewIfOpen?.()) return;
+        exitPublicShop();
+        return;
+      }
       if (store.previewImageUrl) {
         store.previewImageUrl = '';
       } else if (showShareModal.value) {

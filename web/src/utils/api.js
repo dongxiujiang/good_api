@@ -16,30 +16,37 @@ function buildUrl(base, path) {
   return `${b}${path}`;
 }
 
-async function requestJson(base, path, { token = '', storeId = '', ...options } = {}) {
+async function requestJson(base, path, { token = '', storeId = '', timeoutMs = 12000, ...options } = {}) {
   const headers = {
     ...(options.body && !(options.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
     ...(storeId ? { 'X-Store-Id': storeId } : {}),
     ...(options.headers || {}),
   };
-  const resp = await fetch(buildUrl(base, path), {
-    ...options,
-    credentials: 'include',
-    headers,
-  });
-  const data = await resp.json().catch(() => ({ code: 1, message: `HTTP ${resp.status}` }));
-  if (!resp.ok || data.code !== 0) {
-    const err = new Error(data.message || `请求失败 (${resp.status})`);
-    err.status = resp.status;
-    throw err;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller && timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    const resp = await fetch(buildUrl(base, path), {
+      ...options,
+      credentials: 'include',
+      headers,
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    const data = await resp.json().catch(() => ({ code: 1, message: `HTTP ${resp.status}` }));
+    if (!resp.ok || data.code !== 0) {
+      const err = new Error(data.message || `请求失败 (${resp.status})`);
+      err.status = resp.status;
+      throw err;
+    }
+    return data;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  return data;
 }
 
 export const api = {
   health(base) {
-    return requestJson(base, '/api/health');
+    return requestJson(base, '/api/health', { timeoutMs: 4500 });
   },
   getAppInfo(base) {
     return requestJson(base, '/api/app-info');

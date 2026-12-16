@@ -27,10 +27,10 @@
             </button>
           </div>
           <div class="row-gap center" style="margin-top: 10px">
-            <a :href="shareUrl" target="_blank" rel="noopener" class="btn btn-outline">
+            <button type="button" class="btn btn-outline" @click="openPreview">
               <ExternalLink :size="15" />
               <span>打开顾客逛店页预览</span>
-            </a>
+            </button>
           </div>
         </div>
 
@@ -55,7 +55,7 @@ const props = defineProps({
   open: Boolean,
   storeId: { type: String, default: '' },
 });
-defineEmits(['close']);
+const emit = defineEmits(['close']);
 
 const busy = ref(false);
 const qrDataUrl = ref('');
@@ -69,10 +69,14 @@ const targetStore = computed(() => {
 const shareUrl = computed(() => {
   const code = targetStore.value?.shareCode;
   if (!code) return '';
-  const origin =
-    typeof window !== 'undefined' && /^https?:/.test(window.location.origin)
-      ? window.location.origin
-      : String(store.apiBase || 'https://dongxiu.fun').replace(/\/+$/, '');
+  const isLocalOrigin =
+    store.isNative ||
+    typeof window === 'undefined' ||
+    !/^https?:/.test(window.location.origin) ||
+    /^(localhost|127\.0\.0\.1)$/i.test(window.location.hostname);
+  const origin = isLocalOrigin
+    ? String(store.apiBase || 'https://dongxiu.fun').replace(/\/+$/, '')
+    : window.location.origin;
   return `${origin}/#/shop/${code}`;
 });
 
@@ -107,10 +111,38 @@ async function onToggle(enabled) {
 async function copyLink() {
   if (!shareUrl.value) return;
   try {
-    await navigator.clipboard.writeText(shareUrl.value);
-    showToast('分享链接已复制，可直接发给顾客', 'success');
-  } catch {
-    showToast('请长按输入框复制链接', 'info');
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(shareUrl.value);
+      showToast('分享链接已复制，可直接发给顾客', 'success');
+      return;
+    }
+  } catch {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = shareUrl.value;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    if (ok) {
+      showToast('分享链接已复制，可直接发给顾客', 'success');
+      return;
+    }
+  } catch {}
+  showToast('请长按输入框复制链接', 'info');
+}
+
+function openPreview() {
+  const code = targetStore.value?.shareCode;
+  if (!code) return;
+  emit('close');
+  if (store.isNative) {
+    window.location.hash = `#/shop/${code}?preview=1`;
+  } else {
+    window.open(`${shareUrl.value}?preview=1`, '_blank', 'noopener');
   }
 }
 </script>

@@ -44,8 +44,23 @@
             required
           />
         </div>
+        <label v-if="biometric.supported" class="biometric-check">
+          <input v-model="bindBiometricOnLogin" type="checkbox" />
+          <span>登录后绑定指纹快捷登录（断网也可刷指纹查看缓存商品）</span>
+        </label>
         <button type="submit" class="btn btn-primary btn-lg" style="width: 100%" :disabled="submitting">
           {{ submitting ? '登录中...' : '登录进入门店' }}
+        </button>
+        <button
+          v-if="biometric.supported && biometric.saved"
+          type="button"
+          class="btn btn-outline btn-lg biometric-btn"
+          style="width: 100%"
+          :disabled="submitting"
+          @click="onBiometricLogin"
+        >
+          <Fingerprint :size="18" />
+          <span>指纹快捷登录{{ biometricLabel ? `（${biometricLabel}）` : '' }}</span>
         </button>
       </form>
 
@@ -439,16 +454,18 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onBeforeUnmount } from 'vue';
-import { Smartphone, Lock, WifiOff, Store, Camera, ShoppingCart, Cloud } from 'lucide-vue-next';
+import { ref, reactive, computed, onMounted, watch, onBeforeUnmount } from 'vue';
+import { Smartphone, Lock, WifiOff, Store, Camera, ShoppingCart, Cloud, Fingerprint } from 'lucide-vue-next';
 import { api } from '../utils/api.js';
 import {
   store,
   loginWithAccount,
+  loginWithBiometric,
   registerWithEmail,
   enterOfflineGuestMode,
   showToast,
 } from '../utils/store.js';
+import { checkBiometricStatus, bindBiometricLogin } from '../utils/biometric.js';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
@@ -459,9 +476,38 @@ const cooldown = ref(0);
 const devCodeTip = ref('');
 let timer = null;
 
-const loginForm = reactive({ account: '', password: '' });
+const loginForm = reactive({ account: store.lastAccount || '', password: '' });
 const regForm = reactive({ merchantName: '', email: '', code: '', password: '' });
 const resetForm = reactive({ email: '', code: '', newPassword: '' });
+const biometric = reactive({ supported: false, saved: false, meta: null });
+const bindBiometricOnLogin = ref(true);
+
+const biometricLabel = computed(() => biometric.meta?.username || biometric.meta?.account || '');
+
+watch(
+  () => store.lastAccount,
+  (val) => {
+    if (val && !loginForm.account) {
+      loginForm.account = val;
+    }
+  }
+);
+
+onMounted(async () => {
+  if (store.lastAccount && !loginForm.account) {
+    loginForm.account = store.lastAccount;
+  }
+  if (store.isNative) {
+    const status = await checkBiometricStatus();
+    biometric.supported = status.supported;
+    biometric.saved = status.saved;
+    biometric.meta = status.meta;
+    bindBiometricOnLogin.value = !status.saved;
+    if (!loginForm.account && status.meta?.account) {
+      loginForm.account = status.meta.account;
+    }
+  }
+});
 
 const apkUrl = computed(() => {
   const b = String(store.apiBase || '').replace(/\/+$/, '');
@@ -509,12 +555,39 @@ async function onSendCode(purpose) {
 async function onLogin() {
   submitting.value = true;
   try {
-    await loginWithAccount({
-      account: loginForm.account.trim(),
-      password: loginForm.password,
-    });
+    const account = loginForm.account.trim();
+    const password = loginForm.password;
+    await loginWithAccount({ account, password });
+    if (store.isNative && biometric.supported && bindBiometricOnLogin.value) {
+      try {
+        await bindBiometricLogin({
+          account,
+          password,
+          user: store.user,
+          currentStoreId: store.currentStoreId,
+        });
+        biometric.saved = true;
+        showToast('已绑定指纹快捷登录', 'success');
+      } catch {
+        // 用户取消指纹绑定不影响已成功登录
+      }
+    }
   } catch (err) {
     showToast(err.message || '登录失败', 'error');
+  } finally {
+    submitting.value = false;
+  }
+}
+
+async function onBiometricLogin() {
+  submitting.value = true;
+  try {
+    await loginWithBiometric();
+  } catch (err) {
+    const msg = err?.message || '指纹验证未通过';
+    if (!/cancel|取消/i.test(msg)) {
+      showToast(msg, 'error');
+    }
   } finally {
     submitting.value = false;
   }
