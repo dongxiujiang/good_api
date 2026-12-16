@@ -1,8 +1,9 @@
-// server.js - Dongxiu Store API & Web Host (100% compatible with legacy /api/*)
+// server.js - 东秀商品管理系统 v2.1 (多商家 + 单商家多门店 + 手机号注册 + 全接口鉴权 + 100%保留旧数据)
 const express = require('express');
 const cors = require('cors');
 const bodyParser = require('body-parser');
 const multer = require('multer');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
@@ -10,34 +11,28 @@ const app = express();
 const PORT = Number(process.env.PORT) || 8080;
 const DELETE_PASSWORD = process.env.DELETE_PASSWORD || 'dongxiu';
 
+// 短信网关配置（预留：未配置时自动进入内置演示验证码模式，配置 webhook 后切真实短信）
+const SMS_PROVIDER = (process.env.SMS_PROVIDER || '').trim().toLowerCase(); // '' | 'webhook'
+const SMS_WEBHOOK_URL = (process.env.SMS_WEBHOOK_URL || '').trim();
+const SMS_WEBHOOK_TOKEN = (process.env.SMS_WEBHOOK_TOKEN || '').trim();
+
 const DATA_DIR = path.join(__dirname, 'data');
-const BACKUPS_DIR = path.join(DATA_DIR, 'backups');
+const LEGACY_BACKUPS_DIR = path.join(DATA_DIR, 'backups');
+const LEGACY_META_FILE = path.join(DATA_DIR, 'meta.json');
+const LEGACY_SALES_FILE = path.join(DATA_DIR, 'sales.json');
+const MERCHANTS_DIR = path.join(DATA_DIR, 'merchants');
 const DOWNLOADS_DIR = path.join(DATA_DIR, 'downloads');
 const PUBLIC_DIR = path.join(__dirname, 'public');
-const META_FILE = path.join(DATA_DIR, 'meta.json');
-const SALES_FILE = path.join(DATA_DIR, 'sales.json');
 
-// 确保基础目录存在
-[DATA_DIR, BACKUPS_DIR, DOWNLOADS_DIR].forEach((dir) => {
+const USERS_FILE = path.join(DATA_DIR, 'users.json');
+const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json');
+
+// 确保基础目录存在（绝不删除或改动原有 LEGACY_BACKUPS_DIR）
+[DATA_DIR, LEGACY_BACKUPS_DIR, MERCHANTS_DIR, DOWNLOADS_DIR].forEach((dir) => {
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 });
 
-// 安全路径校验，防止路径穿越，同时保留中文/常见备份名字符
-function sanitizeBackupName(name) {
-  const cleaned = String(name || '').trim();
-  if (!cleaned || cleaned === '.' || cleaned === '..') return '';
-  if (/[\/\\:*?"<>|\x00]/.test(cleaned) || cleaned.includes('..')) return '';
-  return cleaned;
-}
-
-function resolveBackupDir(name) {
-  const safe = sanitizeBackupName(name);
-  if (!safe) return null;
-  const full = path.resolve(BACKUPS_DIR, safe);
-  if (!full.startsWith(path.resolve(BACKUPS_DIR) + path.sep)) return null;
-  return { safe, full };
-}
-
+// ---------------- 基础工具 ----------------
 function readJsonSafe(filePath, fallback) {
   try {
     if (!fs.existsSync(filePath)) return fallback;
@@ -48,69 +43,605 @@ function readJsonSafe(filePath, fallback) {
 }
 
 function writeJsonAtomic(filePath, data) {
-  const tmp = `${filePath}.${Date.now()}.tmp`;
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8');
   fs.renameSync(tmp, filePath);
 }
 
-// 配置 multer 存储，动态目录：backups/<backupName>/images
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    const resolved = resolveBackupDir(req.body.backupName || 'default_backup');
-    if (!resolved) return cb(new Error('非法的备份名称'));
-    const dir = path.join(resolved.full, 'images');
-    fs.mkdirSync(dir, { recursive: true });
-    cb(null, dir);
-  },
-  filename: (req, file, cb) => {
-    let originalName = file.originalname;
-    try {
-      const decoded = Buffer.from(file.originalname, 'latin1').toString('utf8');
-      if (!decoded.includes('\uFFFD')) originalName = decoded;
-    } catch {}
-    const safeName = path.basename(originalName).replace(/[\/\\:*?"<>|\x00]/g, '_') || `${Date.now()}.jpg`;
-    cb(null, safeName);
-  },
-});
+function sanitizeName(name) {
+  const cleaned = String(name || '').trim();
+  if (!cleaned || cleaned === '.' || cleaned === '..') return '';
+  if (/[\/\\:*?"<>|\x00]/.test(cleaned) || cleaned.includes('..')) return '';
+  return cleaned;
+}
 
-const upload = multer({
-  storage,
-  limits: { fileSize: 10 * 1024 * 1024 },
-});
+function isValidPhone(phone) {
+  return /^1[3-9]\d{9}$/.test(String(phone || '').trim());
+}
 
-app.use(cors());
+function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
+  const hash = crypto.scryptSync(String(password), salt, 64).toString('hex');
+  return `${salt}:${hash}`;
+}
+
+function verifyPassword(password, stored) {
+  if (!stored || !stored.includes(':')) return false;
+  const [salt, keyHex] = stored.split(':');
+  const derived = crypto.scryptSync(String(password), salt, 64);
+  const keyBuf = Buffer.from(keyHex, 'hex');
+  if (derived.length !== keyBuf.length) return false;
+  return crypto.timingSafeEqual(derived, keyBuf);
+}
+
+function parseCookies(cookieHeader) {
+  const out = {};
+  if (!cookieHeader) return out;
+  cookieHeader.split(';').forEach((part) => {
+    const idx = part.indexOf('=');
+    if (idx > 0) {
+      const k = part.slice(0, idx).trim();
+      const v = part.slice(idx + 1).trim();
+      try {
+        out[k] = decodeURIComponent(v);
+      } catch {
+        out[k] = v;
+      }
+    }
+  });
+  return out;
+}
+
+function copyDirRecursive(src, dst) {
+  if (!fs.existsSync(src)) return;
+  fs.mkdirSync(dst, { recursive: true });
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    const s = path.join(src, entry.name);
+    const d = path.join(dst, entry.name);
+    if (entry.isDirectory()) copyDirRecursive(s, d);
+    else if (entry.isFile()) fs.copyFileSync(s, d);
+  }
+}
+
+// ---------------- 商家用户 & 会话管理 ----------------
+function loadUsers() {
+  let users = readJsonSafe(USERS_FILE, null);
+  if (!Array.isArray(users) || users.length === 0) {
+    // 初始化主账号 dongxiu（继承现有旧数据目录，零迁移、图片零丢失）
+    const now = Date.now();
+    users = [
+      {
+        id: 'merchant_dongxiu',
+        username: 'dongxiu',
+        phone: '18168868930',
+        merchantName: '东秀总店',
+        role: 'admin',
+        passwordHash: hashPassword(process.env.ADMIN_INIT_PASSWORD || 'dongxiu'),
+        createdAt: now,
+        stores: [
+          {
+            id: 'legacy_main',
+            name: '主店（原有数据）',
+            legacy: true,
+            createdAt: now,
+          },
+        ],
+      },
+    ];
+    writeJsonAtomic(USERS_FILE, users);
+  }
+  return users;
+}
+
+function saveUsers(users) {
+  writeJsonAtomic(USERS_FILE, users);
+}
+
+// 启动时确保主账号已初始化
+loadUsers();
+
+const SESSION_TTL_MS = 30 * 24 * 3600 * 1000; // 30 天免登录
+let sessions = readJsonSafe(SESSIONS_FILE, {});
+
+function saveSessions() {
+  const now = Date.now();
+  const pruned = {};
+  for (const [token, info] of Object.entries(sessions)) {
+    if (info && info.expiresAt > now) pruned[token] = info;
+  }
+  sessions = pruned;
+  writeJsonAtomic(SESSIONS_FILE, sessions);
+}
+
+function createSession(userId) {
+  const token = crypto.randomBytes(32).toString('hex');
+  sessions[token] = { userId, createdAt: Date.now(), expiresAt: Date.now() + SESSION_TTL_MS };
+  saveSessions();
+  return token;
+}
+
+function deleteSession(token) {
+  if (token && sessions[token]) {
+    delete sessions[token];
+    saveSessions();
+  }
+}
+
+function setAuthCookie(res, token) {
+  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
+  res.setHeader(
+    'Set-Cookie',
+    `dx_token=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}`
+  );
+}
+
+function clearAuthCookie(res) {
+  res.setHeader('Set-Cookie', 'dx_token=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
+}
+
+function extractToken(req) {
+  const auth = String(req.headers.authorization || '');
+  if (auth.startsWith('Bearer ')) return auth.slice(7).trim();
+  const cookies = parseCookies(req.headers.cookie || '');
+  if (cookies.dx_token) return cookies.dx_token;
+  if (req.query && typeof req.query.token === 'string' && req.query.token) return req.query.token.trim();
+  return '';
+}
+
+function publicUserView(user) {
+  return {
+    id: user.id,
+    username: user.username,
+    phone: user.phone,
+    merchantName: user.merchantName || user.username,
+    role: user.role || 'merchant',
+    stores: Array.isArray(user.stores) ? user.stores : [],
+    smsConfigured: Boolean(SMS_PROVIDER === 'webhook' && SMS_WEBHOOK_URL),
+  };
+}
+
+// ---------------- 短信验证码存储（内存，带冷却/过期/错误锁定）----------------
+const smsCodes = new Map(); // key: `${purpose}:${phone}` -> { code, expiresAt, sentAt, attempts }
+
+async function dispatchSms(phone, code, purpose) {
+  if (SMS_PROVIDER === 'webhook' && SMS_WEBHOOK_URL) {
+    const resp = await fetch(SMS_WEBHOOK_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(SMS_WEBHOOK_TOKEN ? { Authorization: `Bearer ${SMS_WEBHOOK_TOKEN}` } : {}),
+      },
+      body: JSON.stringify({ phone, code, purpose }),
+    });
+    if (!resp.ok) throw new Error(`短信网关返回 HTTP ${resp.status}`);
+    return { devMode: false };
+  }
+  console.log(`[SMS-DEV] 手机号=${phone} 用途=${purpose} 验证码=${code} (5分钟有效)`);
+  return { devMode: true, devCode: code };
+}
+
+function verifySmsCode(phone, purpose, inputCode) {
+  const key = `${purpose}:${phone}`;
+  const rec = smsCodes.get(key);
+  if (!rec) return { ok: false, message: '请先获取短信验证码' };
+  if (Date.now() > rec.expiresAt) {
+    smsCodes.delete(key);
+    return { ok: false, message: '验证码已过期，请重新获取' };
+  }
+  if (rec.attempts >= 5) {
+    smsCodes.delete(key);
+    return { ok: false, message: '验证码错误次数过多，请重新获取' };
+  }
+  if (String(inputCode || '').trim() !== rec.code) {
+    rec.attempts += 1;
+    return { ok: false, message: '验证码错误' };
+  }
+  smsCodes.delete(key);
+  return { ok: true };
+}
+
+// ---------------- 门店路径解析（严格按 merchantId + storeId 隔离）----------------
+function getStorePaths(user, requestedStoreId) {
+  const stores = Array.isArray(user.stores) ? user.stores : [];
+  let store = stores.find((s) => s.id === requestedStoreId);
+  if (!store) store = stores[0];
+  if (!store) return null;
+
+  if (store.legacy && user.id === 'merchant_dongxiu') {
+    return {
+      store,
+      backupsDir: LEGACY_BACKUPS_DIR,
+      metaFile: LEGACY_META_FILE,
+      salesFile: LEGACY_SALES_FILE,
+    };
+  }
+  const storeRoot = path.join(MERCHANTS_DIR, user.id, 'stores', store.id);
+  const backupsDir = path.join(storeRoot, 'backups');
+  fs.mkdirSync(backupsDir, { recursive: true });
+  return {
+    store,
+    backupsDir,
+    metaFile: path.join(storeRoot, 'meta.json'),
+    salesFile: path.join(storeRoot, 'sales.json'),
+  };
+}
+
+function resolveBackupDirIn(backupsDir, name) {
+  const safe = sanitizeName(name);
+  if (!safe) return null;
+  const full = path.resolve(backupsDir, safe);
+  if (!full.startsWith(path.resolve(backupsDir) + path.sep)) return null;
+  return { safe, full };
+}
+
+// ---------------- 鉴权中间件 ----------------
+function requireAuth(req, res, next) {
+  const token = extractToken(req);
+  if (!token || !sessions[token]) {
+    return res.status(401).json({ code: 401, message: '请先登录商家账号' });
+  }
+  const sess = sessions[token];
+  if (Date.now() > sess.expiresAt) {
+    deleteSession(token);
+    return res.status(401).json({ code: 401, message: '登录已过期，请重新登录' });
+  }
+  const users = loadUsers();
+  const user = users.find((u) => u.id === sess.userId);
+  if (!user) {
+    deleteSession(token);
+    return res.status(401).json({ code: 401, message: '账号不存在，请重新登录' });
+  }
+  const storeId = String(req.headers['x-store-id'] || req.query.storeId || req.body?.storeId || '').trim();
+  const storeCtx = getStorePaths(user, storeId);
+  if (!storeCtx) {
+    return res.status(400).json({ code: 1, message: '当前账号下没有可用门店' });
+  }
+  req.authToken = token;
+  req.user = user;
+  req.storeCtx = storeCtx;
+  next();
+}
+
+// ---------------- 中间件配置 ----------------
+app.use(cors({ origin: true, credentials: true }));
 app.use(bodyParser.json({ limit: '50mb' }));
 app.use(bodyParser.urlencoded({ extended: true, limit: '50mb' }));
 
-// 日志
 app.use((req, res, next) => {
   if (req.url.startsWith('/api/')) {
-    console.log(`[${new Date().toLocaleString()}] ${req.method} ${req.url}`);
+    console.log(`[${new Date().toLocaleString()}] ${req.method} ${req.path}`);
   }
   next();
 });
 
-// ---------- 原有接口保留（100% 兼容旧版）----------
+// 图片上传（走鉴权后从 req.storeCtx 写入当前商家的当前门店目录）
+const upload = multer({
+  storage: multer.diskStorage({
+    destination: (req, file, cb) => {
+      const storeId = String(req.headers['x-store-id'] || req.query.storeId || req.body?.storeId || '').trim();
+      const ctx = getStorePaths(req.user, storeId) || req.storeCtx;
+      const resolved = resolveBackupDirIn(ctx.backupsDir, req.body.backupName || 'default_backup');
+      if (!resolved) return cb(new Error('非法的备份名称'));
+      const dir = path.join(resolved.full, 'images');
+      fs.mkdirSync(dir, { recursive: true });
+      cb(null, dir);
+    },
+    filename: (req, file, cb) => {
+      let originalName = file.originalname;
+      try {
+        const decoded = Buffer.from(file.originalname, 'latin1').toString('utf8');
+        if (!decoded.includes('\uFFFD')) originalName = decoded;
+      } catch {}
+      const safeName = path.basename(originalName).replace(/[\/\\:*?"<>|\x00]/g, '_') || `${Date.now()}.jpg`;
+      cb(null, safeName);
+    },
+  }),
+  limits: { fileSize: 10 * 1024 * 1024 },
+});
+
+// ================= 公开接口（未登录可访问）=================
 app.get('/api/health', (req, res) => {
   res.json({
     code: 0,
     message: '服务正常',
-    version: '2.0.0',
+    version: '2.1.0',
+    smsConfigured: Boolean(SMS_PROVIDER === 'webhook' && SMS_WEBHOOK_URL),
     timestamp: new Date().toLocaleString(),
   });
 });
 
-// ---------- 上传/保存备份 ----------
-app.post('/api/upload', (req, res) => {
+app.get('/api/app-info', (req, res) => {
+  const apkPath = path.join(DOWNLOADS_DIR, 'DongxiuStore.apk');
+  if (!fs.existsSync(apkPath)) {
+    return res.json({ code: 0, data: { available: false, version: '2.1.0' } });
+  }
+  const stat = fs.statSync(apkPath);
+  res.json({
+    code: 0,
+    data: {
+      available: true,
+      version: '2.1.0',
+      url: '/downloads/DongxiuStore.apk',
+      size: stat.size,
+      updatedAt: stat.mtime.toLocaleString(),
+    },
+  });
+});
+
+// ================= 认证与账号接口 =================
+app.post('/api/auth/send-code', async (req, res) => {
+  try {
+    const phone = String(req.body.phone || '').trim();
+    const purpose = String(req.body.purpose || 'register').trim(); // 'register' | 'change-phone'
+    if (!isValidPhone(phone)) {
+      return res.status(400).json({ code: 1, message: '请输入正确的 11 位中国大陆手机号' });
+    }
+    if (!['register', 'change-phone'].includes(purpose)) {
+      return res.status(400).json({ code: 1, message: '非法的验证码用途' });
+    }
+    const users = loadUsers();
+    if (purpose === 'register' && users.some((u) => u.phone === phone)) {
+      return res.status(400).json({ code: 1, message: '该手机号已注册，请直接登录' });
+    }
+    if (purpose === 'change-phone' && users.some((u) => u.phone === phone)) {
+      return res.status(400).json({ code: 1, message: '该手机号已被其他商家账号绑定' });
+    }
+
+    const key = `${purpose}:${phone}`;
+    const existing = smsCodes.get(key);
+    const now = Date.now();
+    if (existing && now - existing.sentAt < 60 * 1000) {
+      const wait = Math.ceil((60 * 1000 - (now - existing.sentAt)) / 1000);
+      return res.status(429).json({ code: 1, message: `发送过于频繁，请 ${wait} 秒后再试` });
+    }
+
+    const code = String(Math.floor(100000 + Math.random() * 900000));
+    smsCodes.set(key, { code, sentAt: now, expiresAt: now + 5 * 60 * 1000, attempts: 0 });
+    const dispatch = await dispatchSms(phone, code, purpose);
+    res.json({
+      code: 0,
+      message: dispatch.devMode
+        ? '当前未配置短信服务，已生成临时演示验证码（5分钟有效）'
+        : '验证码已发送，请注意查收短信',
+      data: dispatch.devMode ? { devMode: true, devCode: dispatch.devCode } : { devMode: false },
+    });
+  } catch (err) {
+    res.status(500).json({ code: 1, message: '发送验证码失败：' + err.message });
+  }
+});
+
+app.post('/api/auth/register', (req, res) => {
+  try {
+    const phone = String(req.body.phone || '').trim();
+    const code = String(req.body.code || '').trim();
+    const password = String(req.body.password || '');
+    const merchantName = String(req.body.merchantName || '').trim() || `商家${phone.slice(-4)}`;
+    const usernameInput = String(req.body.username || '').trim();
+
+    if (!isValidPhone(phone)) return res.status(400).json({ code: 1, message: '请输入正确的 11 位手机号' });
+    if (password.length < 6) return res.status(400).json({ code: 1, message: '密码至少需要 6 位' });
+
+    const smsCheck = verifySmsCode(phone, 'register', code);
+    if (!smsCheck.ok) return res.status(400).json({ code: 1, message: smsCheck.message });
+
+    const users = loadUsers();
+    if (users.some((u) => u.phone === phone)) {
+      return res.status(400).json({ code: 1, message: '该手机号已注册' });
+    }
+    const username = usernameInput || phone;
+    if (users.some((u) => u.username.toLowerCase() === username.toLowerCase())) {
+      return res.status(400).json({ code: 1, message: '该用户名已被占用' });
+    }
+
+    const now = Date.now();
+    const userId = `m_${now}_${crypto.randomBytes(3).toString('hex')}`;
+    const storeId = `s_${now}_${crypto.randomBytes(2).toString('hex')}`;
+    const newUser = {
+      id: userId,
+      username,
+      phone,
+      merchantName,
+      role: 'merchant',
+      passwordHash: hashPassword(password),
+      createdAt: now,
+      stores: [
+        {
+          id: storeId,
+          name: `${merchantName}（总店）`,
+          legacy: false,
+          createdAt: now,
+        },
+      ],
+    };
+    users.push(newUser);
+    saveUsers(users);
+
+    // 立即创建独立空白门店目录（严禁从其他账号复制）
+    fs.mkdirSync(path.join(MERCHANTS_DIR, userId, 'stores', storeId, 'backups'), { recursive: true });
+
+    const token = createSession(userId);
+    setAuthCookie(res, token);
+    res.json({
+      code: 0,
+      message: '注册成功，已为您创建独立空白门店',
+      data: { token, user: publicUserView(newUser) },
+    });
+  } catch (err) {
+    res.status(500).json({ code: 1, message: '注册失败：' + err.message });
+  }
+});
+
+app.post('/api/auth/login', (req, res) => {
+  try {
+    const account = String(req.body.account || '').trim();
+    const password = String(req.body.password || '');
+    if (!account || !password) {
+      return res.status(400).json({ code: 1, message: '请输入账号（手机号或用户名）和密码' });
+    }
+    const users = loadUsers();
+    const user = users.find(
+      (u) => u.phone === account || u.username.toLowerCase() === account.toLowerCase()
+    );
+    if (!user || !verifyPassword(password, user.passwordHash)) {
+      return res.status(401).json({ code: 1, message: '账号或密码错误' });
+    }
+    const token = createSession(user.id);
+    setAuthCookie(res, token);
+    res.json({
+      code: 0,
+      message: '登录成功',
+      data: { token, user: publicUserView(user) },
+    });
+  } catch (err) {
+    res.status(500).json({ code: 1, message: '登录失败：' + err.message });
+  }
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  const token = extractToken(req);
+  deleteSession(token);
+  clearAuthCookie(res);
+  res.json({ code: 0, message: '已退出登录' });
+});
+
+app.get('/api/auth/me', (req, res) => {
+  const token = extractToken(req);
+  if (!token || !sessions[token] || Date.now() > sessions[token].expiresAt) {
+    return res.json({ code: 0, data: { authenticated: false, user: null } });
+  }
+  const users = loadUsers();
+  const user = users.find((u) => u.id === sessions[token].userId);
+  if (!user) return res.json({ code: 0, data: { authenticated: false, user: null } });
+  res.json({ code: 0, data: { authenticated: true, token, user: publicUserView(user) } });
+});
+
+app.post('/api/auth/change-password', requireAuth, (req, res) => {
+  const oldPassword = String(req.body.oldPassword || '');
+  const newPassword = String(req.body.newPassword || '');
+  if (newPassword.length < 6) {
+    return res.status(400).json({ code: 1, message: '新密码至少需要 6 位' });
+  }
+  const users = loadUsers();
+  const idx = users.findIndex((u) => u.id === req.user.id);
+  if (idx === -1 || !verifyPassword(oldPassword, users[idx].passwordHash)) {
+    return res.status(400).json({ code: 1, message: '原密码不正确' });
+  }
+  users[idx].passwordHash = hashPassword(newPassword);
+  saveUsers(users);
+  res.json({ code: 0, message: '密码修改成功' });
+});
+
+app.post('/api/auth/change-phone', requireAuth, (req, res) => {
+  const password = String(req.body.password || '');
+  const newPhone = String(req.body.newPhone || '').trim();
+  const code = String(req.body.code || '').trim();
+  if (!isValidPhone(newPhone)) {
+    return res.status(400).json({ code: 1, message: '请输入正确的 11 位新手机号' });
+  }
+  const users = loadUsers();
+  const idx = users.findIndex((u) => u.id === req.user.id);
+  if (idx === -1 || !verifyPassword(password, users[idx].passwordHash)) {
+    return res.status(400).json({ code: 1, message: '当前账号密码不正确' });
+  }
+  if (users.some((u) => u.phone === newPhone && u.id !== req.user.id)) {
+    return res.status(400).json({ code: 1, message: '该手机号已被其他商家占用' });
+  }
+  const smsCheck = verifySmsCode(newPhone, 'change-phone', code);
+  if (!smsCheck.ok) return res.status(400).json({ code: 1, message: smsCheck.message });
+
+  users[idx].phone = newPhone;
+  saveUsers(users);
+  res.json({ code: 0, message: '手机号更换成功', data: { user: publicUserView(users[idx]) } });
+});
+
+// ================= 单商家多门店管理 =================
+app.get('/api/stores', requireAuth, (req, res) => {
+  res.json({ code: 0, data: req.user.stores || [] });
+});
+
+app.post('/api/stores', requireAuth, (req, res) => {
+  try {
+    const name = sanitizeName(req.body.name);
+    const copyFromStoreId = String(req.body.copyFromStoreId || '').trim();
+    if (!name || name.length > 20) {
+      return res.status(400).json({ code: 1, message: '请输入 1-20 字的合法门店名称' });
+    }
+    const users = loadUsers();
+    const idx = users.findIndex((u) => u.id === req.user.id);
+    if (idx === -1) return res.status(404).json({ code: 1, message: '账号不存在' });
+
+    const newStore = {
+      id: `s_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      name,
+      legacy: false,
+      createdAt: Date.now(),
+    };
+    const newBackupsDir = path.join(MERCHANTS_DIR, req.user.id, 'stores', newStore.id, 'backups');
+    fs.mkdirSync(newBackupsDir, { recursive: true });
+
+    // 仅允许复制同一商家自己的其他门店（严禁跨账号）
+    if (copyFromStoreId) {
+      const srcStore = (users[idx].stores || []).find((s) => s.id === copyFromStoreId);
+      if (srcStore) {
+        const srcCtx = getStorePaths(users[idx], srcStore.id);
+        if (srcCtx && fs.existsSync(srcCtx.backupsDir)) {
+          copyDirRecursive(srcCtx.backupsDir, newBackupsDir);
+        }
+      }
+    }
+
+    users[idx].stores.push(newStore);
+    saveUsers(users);
+    res.json({
+      code: 0,
+      message: copyFromStoreId ? `已创建分店「${name}」并复制商品数据` : `已创建空白分店「${name}」`,
+      data: { store: newStore, stores: users[idx].stores },
+    });
+  } catch (err) {
+    res.status(500).json({ code: 1, message: '创建门店失败：' + err.message });
+  }
+});
+
+app.post('/api/stores/rename', requireAuth, (req, res) => {
+  const storeId = String(req.body.storeId || '').trim();
+  const name = sanitizeName(req.body.name);
+  if (!name || name.length > 20) return res.status(400).json({ code: 1, message: '请输入合法的门店名称' });
+  const users = loadUsers();
+  const idx = users.findIndex((u) => u.id === req.user.id);
+  const store = (users[idx]?.stores || []).find((s) => s.id === storeId);
+  if (!store) return res.status(404).json({ code: 1, message: '门店不存在' });
+  store.name = name;
+  saveUsers(users);
+  res.json({ code: 0, message: '门店已重命名', data: { stores: users[idx].stores } });
+});
+
+app.post('/api/stores/delete', requireAuth, (req, res) => {
+  const storeId = String(req.body.storeId || '').trim();
+  const users = loadUsers();
+  const idx = users.findIndex((u) => u.id === req.user.id);
+  const stores = users[idx]?.stores || [];
+  if (stores.length <= 1) return res.status(400).json({ code: 1, message: '至少保留一个门店' });
+  const target = stores.find((s) => s.id === storeId);
+  if (!target) return res.status(404).json({ code: 1, message: '门店不存在' });
+  if (target.legacy) return res.status(400).json({ code: 1, message: '原有主店受保护，不可删除' });
+
+  users[idx].stores = stores.filter((s) => s.id !== storeId);
+  saveUsers(users);
+  const dir = path.join(MERCHANTS_DIR, req.user.id, 'stores', storeId);
+  if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
+  res.json({ code: 0, message: `已删除门店「${target.name}」`, data: { stores: users[idx].stores } });
+});
+
+// ================= 商品备份与图片接口（全部按当前登录商家 + 门店隔离）=================
+app.post('/api/upload', requireAuth, (req, res) => {
   try {
     const { backupName, goodsList, categories } = req.body;
     if (!backupName || !goodsList || !Array.isArray(goodsList)) {
       return res.status(400).json({ code: 1, message: '缺少 backupName 或 goodsList' });
     }
-    const resolved = resolveBackupDir(backupName);
-    if (!resolved) {
-      return res.status(400).json({ code: 1, message: '备份名称包含非法字符' });
-    }
+    const { backupsDir, metaFile } = req.storeCtx;
+    const resolved = resolveBackupDirIn(backupsDir, backupName);
+    if (!resolved) return res.status(400).json({ code: 1, message: '备份名称包含非法字符' });
 
     fs.mkdirSync(resolved.full, { recursive: true });
     const jsonFile = path.join(resolved.full, 'backup.json');
@@ -123,47 +654,36 @@ app.post('/api/upload', (req, res) => {
     };
     writeJsonAtomic(jsonFile, saveData);
 
-    // 如果尚未设置默认工作库，自动将首次上传的备份设为工作库
-    const meta = readJsonSafe(META_FILE, {});
+    const meta = readJsonSafe(metaFile, {});
     if (!meta.activeBackup) {
-      writeJsonAtomic(META_FILE, { ...meta, activeBackup: resolved.safe });
+      writeJsonAtomic(metaFile, { ...meta, activeBackup: resolved.safe });
     }
 
-    console.log(`[上传成功] 备份名: ${resolved.safe}, 商品数: ${goodsList.length}`);
     res.json({ code: 0, message: '上传成功', data: { backupName: resolved.safe, count: goodsList.length } });
   } catch (error) {
-    console.error('上传失败:', error);
     res.status(500).json({ code: 1, message: '服务器错误：' + error.message });
   }
 });
 
-// ---------- 图片上传 ----------
-app.post('/api/upload/image', (req, res) => {
+app.post('/api/upload/image', requireAuth, (req, res) => {
   upload.single('file')(req, res, (err) => {
-    if (err) {
-      return res.status(400).json({ code: 1, message: '图片上传失败：' + err.message });
-    }
-    try {
-      if (!req.file) return res.status(400).json({ code: 1, message: '没有收到图片文件' });
-      console.log(`[图片上传] 备份: ${req.body.backupName}, 文件: ${req.file.filename}`);
-      res.json({ code: 0, message: '图片上传成功', data: { filename: req.file.filename } });
-    } catch (error) {
-      res.status(500).json({ code: 1, message: '图片上传失败' });
-    }
+    if (err) return res.status(400).json({ code: 1, message: '图片上传失败：' + err.message });
+    if (!req.file) return res.status(400).json({ code: 1, message: '没有收到图片文件' });
+    res.json({ code: 0, message: '图片上传成功', data: { filename: req.file.filename } });
   });
 });
 
-// ---------- 获取备份列表 ----------
-app.get('/api/backups', (req, res) => {
+app.get('/api/backups', requireAuth, (req, res) => {
   try {
-    if (!fs.existsSync(BACKUPS_DIR)) return res.json({ code: 0, data: [], activeBackup: '' });
-    const meta = readJsonSafe(META_FILE, {});
+    const { backupsDir, metaFile, store } = req.storeCtx;
+    if (!fs.existsSync(backupsDir)) return res.json({ code: 0, data: [], activeBackup: '', storeId: store.id });
+    const meta = readJsonSafe(metaFile, {});
     const dirs = fs
-      .readdirSync(BACKUPS_DIR, { withFileTypes: true })
+      .readdirSync(backupsDir, { withFileTypes: true })
       .filter((d) => d.isDirectory())
       .map((d) => {
-        const jsonPath = path.join(BACKUPS_DIR, d.name, 'backup.json');
-        const imgDir = path.join(BACKUPS_DIR, d.name, 'images');
+        const jsonPath = path.join(backupsDir, d.name, 'backup.json');
+        const imgDir = path.join(backupsDir, d.name, 'images');
         const info = {
           name: d.name,
           count: 0,
@@ -190,15 +710,20 @@ app.get('/api/backups', (req, res) => {
       })
       .sort((a, b) => (b.isActive ? 1 : 0) - (a.isActive ? 1 : 0) || b.updatedAt - a.updatedAt);
 
-    res.json({ code: 0, data: dirs, activeBackup: meta.activeBackup || (dirs[0]?.name || '') });
+    res.json({
+      code: 0,
+      data: dirs,
+      storeId: store.id,
+      activeBackup: meta.activeBackup || (dirs[0]?.name || ''),
+    });
   } catch (error) {
     res.status(500).json({ code: 1, message: '读取列表失败' });
   }
 });
 
-// ---------- 下载指定备份 ----------
-app.get('/api/download', (req, res) => {
-  const resolved = resolveBackupDir(req.query.name);
+app.get('/api/download', requireAuth, (req, res) => {
+  const { backupsDir } = req.storeCtx;
+  const resolved = resolveBackupDirIn(backupsDir, req.query.name);
   if (!resolved) return res.status(400).json({ code: 1, message: '缺少或非法的备份名' });
   try {
     const jsonPath = path.join(resolved.full, 'backup.json');
@@ -206,11 +731,7 @@ app.get('/api/download', (req, res) => {
     const data = JSON.parse(fs.readFileSync(jsonPath, 'utf-8'));
     const normalizedGoods = (data.goodsList || []).map((g) => {
       const img = g.image || g.imageFileName || '';
-      return {
-        ...g,
-        image: img,
-        imageFileName: img,
-      };
+      return { ...g, image: img, imageFileName: img };
     });
     res.json({
       code: 0,
@@ -227,22 +748,22 @@ app.get('/api/download', (req, res) => {
   }
 });
 
-// ---------- 删除备份（后端校验删除密码）----------
-app.post('/api/delbackup', (req, res) => {
-  const resolved = resolveBackupDir(req.body.name);
+app.post('/api/delbackup', requireAuth, (req, res) => {
+  const { backupsDir, metaFile } = req.storeCtx;
+  const resolved = resolveBackupDirIn(backupsDir, req.body.name);
   if (!resolved) return res.status(400).json({ code: 1, message: '缺少或非法的备份名' });
   const password = String(req.body.password ?? '');
-  if (password !== DELETE_PASSWORD) {
-    return res.status(403).json({ code: 1, message: '删除密码错误' });
+  // 支持输入账号登录密码 或 全局删除密码
+  if (!verifyPassword(password, req.user.passwordHash) && password !== DELETE_PASSWORD) {
+    return res.status(403).json({ code: 1, message: '验证密码错误（请输入当前账号密码）' });
   }
   try {
     if (fs.existsSync(resolved.full)) {
       fs.rmSync(resolved.full, { recursive: true, force: true });
-      const meta = readJsonSafe(META_FILE, {});
+      const meta = readJsonSafe(metaFile, {});
       if (meta.activeBackup === resolved.safe) {
-        writeJsonAtomic(META_FILE, { ...meta, activeBackup: '' });
+        writeJsonAtomic(metaFile, { ...meta, activeBackup: '' });
       }
-      console.log(`[删除备份] ${resolved.safe}`);
       res.json({ code: 0, message: '删除成功' });
     } else {
       res.status(404).json({ code: 1, message: '备份不存在' });
@@ -252,33 +773,27 @@ app.post('/api/delbackup', (req, res) => {
   }
 });
 
-// ---------- 工作库设置（让网页端自动加载当前默认备份）----------
-app.get('/api/workspace', (req, res) => {
-  const meta = readJsonSafe(META_FILE, {});
-  res.json({ code: 0, data: { activeBackup: meta.activeBackup || '' } });
-});
-
-app.post('/api/workspace/active', (req, res) => {
-  const resolved = resolveBackupDir(req.body.name);
+app.post('/api/workspace/active', requireAuth, (req, res) => {
+  const { backupsDir, metaFile } = req.storeCtx;
+  const resolved = resolveBackupDirIn(backupsDir, req.body.name);
   if (!resolved) return res.status(400).json({ code: 1, message: '非法的备份名' });
-  const meta = readJsonSafe(META_FILE, {});
-  writeJsonAtomic(META_FILE, { ...meta, activeBackup: resolved.safe });
+  const meta = readJsonSafe(metaFile, {});
+  writeJsonAtomic(metaFile, { ...meta, activeBackup: resolved.safe });
   res.json({ code: 0, message: '已切换默认工作库', data: { activeBackup: resolved.safe } });
 });
 
-// ---------- 收银流水记录（新增，存于 data/sales.json，不影响旧备份）----------
-app.get('/api/sales', (req, res) => {
-  const sales = readJsonSafe(SALES_FILE, []);
+app.get('/api/sales', requireAuth, (req, res) => {
+  const sales = readJsonSafe(req.storeCtx.salesFile, []);
   res.json({ code: 0, data: Array.isArray(sales) ? sales.slice(0, 300) : [] });
 });
 
-app.post('/api/sales', (req, res) => {
+app.post('/api/sales', requireAuth, (req, res) => {
   try {
     const record = req.body;
     if (!record || !Array.isArray(record.items) || record.items.length === 0) {
       return res.status(400).json({ code: 1, message: '缺少收银明细' });
     }
-    const sales = readJsonSafe(SALES_FILE, []);
+    const sales = readJsonSafe(req.storeCtx.salesFile, []);
     const entry = {
       id: record.id || `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       backupName: record.backupName || '',
@@ -298,36 +813,32 @@ app.post('/api/sales', (req, res) => {
       })),
     };
     const next = [entry, ...(Array.isArray(sales) ? sales : [])].slice(0, 500);
-    writeJsonAtomic(SALES_FILE, next);
+    writeJsonAtomic(req.storeCtx.salesFile, next);
     res.json({ code: 0, message: '收银记录已保存', data: entry });
   } catch (error) {
     res.status(500).json({ code: 1, message: '保存收银记录失败' });
   }
 });
 
-// ---------- APK 下载信息检查 ----------
-app.get('/api/app-info', (req, res) => {
-  const apkPath = path.join(DOWNLOADS_DIR, 'DongxiuStore.apk');
-  if (!fs.existsSync(apkPath)) {
-    return res.json({ code: 0, data: { available: false } });
+// 鉴权保护的图片读取（按当前登录商家 + 门店隔离，防止跨账号访问）
+app.get('/api/images/:backupName/images/:filename', requireAuth, (req, res) => {
+  const { backupsDir } = req.storeCtx;
+  const resolved = resolveBackupDirIn(backupsDir, req.params.backupName);
+  const safeFile = sanitizeName(req.params.filename);
+  if (!resolved || !safeFile) return res.status(400).end();
+  const imgPath = path.resolve(resolved.full, 'images', safeFile);
+  const imgRoot = path.resolve(resolved.full, 'images') + path.sep;
+  if (!imgPath.startsWith(imgRoot) || !fs.existsSync(imgPath)) {
+    return res.status(404).end();
   }
-  const stat = fs.statSync(apkPath);
-  res.json({
-    code: 0,
-    data: {
-      available: true,
-      url: '/downloads/DongxiuStore.apk',
-      size: stat.size,
-      updatedAt: stat.mtime.toLocaleString(),
-    },
-  });
+  res.setHeader('Cache-Control', 'private, max-age=3600');
+  res.sendFile(imgPath);
 });
 
-// ---------- 静态图片访问 & APK 下载 ----------
-app.use('/api/images', express.static(BACKUPS_DIR));
+// APK 公开下载
 app.use('/downloads', express.static(DOWNLOADS_DIR));
 
-// ---------- 静态托管新版 Web 应用 ----------
+// 静态托管新版 Web 应用
 if (fs.existsSync(PUBLIC_DIR)) {
   app.use(express.static(PUBLIC_DIR));
   app.get('/{*splat}', (req, res, next) => {
@@ -338,12 +849,12 @@ if (fs.existsSync(PUBLIC_DIR)) {
   });
 }
 
-// 启动
 app.listen(PORT, '0.0.0.0', () => {
   console.log('========================================');
-  console.log('东秀商品管理系统 v2.0 (API + Web) 已启动');
+  console.log('东秀商品管理系统 v2.1 (多商家多门店版) 已启动');
   console.log(`端口: ${PORT}`);
-  console.log(`备份目录: ${BACKUPS_DIR}`);
-  console.log(`网页目录: ${PUBLIC_DIR} (${fs.existsSync(PUBLIC_DIR) ? '已就绪' : '未构建'})`);
+  console.log(`旧主店备份目录: ${LEGACY_BACKUPS_DIR}`);
+  console.log(`多商家数据目录: ${MERCHANTS_DIR}`);
+  console.log(`短信模式: ${SMS_PROVIDER === 'webhook' && SMS_WEBHOOK_URL ? 'Webhook 真实短信' : '内置演示验证码'}`);
   console.log('========================================');
 });

@@ -4,7 +4,7 @@ STAGE="${1:?missing stage dir}"
 cd "$STAGE"
 tar -xzf goods_v2_bundle.tar.gz
 
-# 1. 保存 APK 到挂载数据卷的 downloads 目录（绝不触碰 backups/）
+# 1. 保存新版 APK 到挂载数据卷的 downloads 目录（绝不触碰 backups/）
 mkdir -p /home/admin/goods-api/data/downloads
 install -m 644 "$STAGE/DongxiuStore.apk" /home/admin/goods-api/data/downloads/DongxiuStore.apk
 
@@ -21,67 +21,70 @@ cd /home/admin/repos/goods-api
 docker compose up -d
 sleep 2
 
-# 4. 安全更新 Nginx：保留全部 SSL 与 /api/ 配置，仅补充 location /
-NGINX_CONF="/etc/nginx/sites-available/goods-api"
-cp -p "$NGINX_CONF" "${NGINX_CONF}.bak.$(date +%Y%m%d%H%M%S)"
-if ! grep -q "location / {" "$NGINX_CONF"; then
-  python3 - "$NGINX_CONF" <<'PYEOF'
-import sys, pathlib
-p = pathlib.Path(sys.argv[1])
-txt = p.read_text(encoding='utf-8')
-anchor = "    listen 443 ssl;"
-upstream = "http" + "://127.0.0.1:8080"
-block = (
-    "    location / {\n"
-    f"        proxy_pass {upstream};\n"
-    "        proxy_http_version 1.1;\n"
-    "        proxy_set_header Host $host;\n"
-    "        proxy_set_header X-Real-IP $remote_addr;\n"
-    "        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n"
-    "        proxy_set_header X-Forwarded-Proto $scheme;\n"
-    "        client_max_body_size 50M;\n"
-    "    }\n\n"
-)
-if anchor not in txt:
-    raise SystemExit("Anchor not found in nginx conf")
-p.write_text(txt.replace(anchor, block + anchor, 1), encoding='utf-8')
-PYEOF
-fi
-nginx -t
-systemctl reload nginx
-
-# 5. 本机端口与旧数据/旧图片/APK 完整性校验
+# 4. 校验容器端口、鉴权隔离、主账号旧数据/旧图片与 APK 下载
 python3 - <<'PYEOF'
 import http.client, json, os, re, urllib.parse
 
-def req(method, path):
+def req(method, path, body=None, headers=None):
     conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=10)
-    conn.request(method, path)
+    hdrs = dict(headers or {})
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        hdrs["Content-Type"] = "application/json"
+    conn.request(method, path, body=data, headers=hdrs)
     resp = conn.getresponse()
-    body = resp.read()
-    headers = dict(resp.getheaders())
+    raw = resp.read()
+    rheaders = dict(resp.getheaders())
     conn.close()
-    return resp.status, headers, body
+    return resp.status, rheaders, raw
 
 s, _, b = req("GET", "/api/health")
 print("HEALTH:", s, b.decode("utf-8", "replace"))
+assert s == 200
 
-s, _, b = req("GET", "/api/backups")
-print("BACKUPS:", s, b.decode("utf-8", "replace"))
-
-s, _, b = req("GET", "/")
-m = re.search(r"<title>.*?</title>", b.decode("utf-8", "replace"))
-print("WEB:", s, m.group(0) if m else "no-title")
+# 未登录访问备份与图片必须被 401 拦截
+s_anon, _, _ = req("GET", "/api/backups")
+print("ANON_BACKUPS_STATUS:", s_anon)
+assert s_anon == 401
 
 imgs = sorted(os.listdir("/home/admin/goods-api/data/backups/135/images"))
-if imgs:
-    enc = urllib.parse.quote(imgs[0])
-    s, h, _ = req("HEAD", f"/api/images/135/images/{enc}")
-    print("LEGACY_IMG_135:", s, imgs[0], "len=", h.get("Content-Length"), "type=", h.get("Content-Type"))
+assert imgs, "no legacy images found"
+enc = urllib.parse.quote(imgs[0])
+s_anon_img, _, _ = req("HEAD", f"/api/images/135/images/{enc}")
+print("ANON_IMG_STATUS:", s_anon_img)
+assert s_anon_img == 401
 
-s, h, _ = req("HEAD", "/downloads/DongxiuStore.apk")
-print("APK_DOWNLOAD:", s, "len=", h.get("Content-Length"))
+# 使用手机号 18168868930 + 密码 dongxiu 登录
+s_login, _, b_login = req("POST", "/api/auth/login", {"account": "18168868930", "password": "dongxiu"})
+print("LOGIN_PHONE:", s_login)
+assert s_login == 200
+login_data = json.loads(b_login.decode("utf-8"))
+token = login_data["data"]["token"]
+user = login_data["data"]["user"]
+print("USER:", user["username"], user["phone"], "stores=", len(user["stores"]))
+assert user["username"] == "dongxiu" and user["phone"] == "18168868930"
+
+# 登录后查询旧备份与旧图片必须全部正常
+auth_hdr = {"Authorization": f"Bearer {token}", "X-Store-Id": user["stores"][0]["id"]}
+s_bk, _, b_bk = req("GET", "/api/backups", headers=auth_hdr)
+bk = json.loads(b_bk.decode("utf-8"))
+print("AUTH_BACKUPS:", s_bk, [x["name"] for x in bk["data"]], "active=", bk["activeBackup"])
+assert s_bk == 200 and len(bk["data"]) >= 4
+
+s_img, h_img, _ = req("HEAD", f"/api/images/135/images/{enc}", headers=auth_hdr)
+print("AUTH_LEGACY_IMG_135:", s_img, imgs[0], "len=", h_img.get("Content-Length"))
+assert s_img == 200
+
+s_web, _, b_web = req("GET", "/")
+m = re.search(r"<title>.*?</title>", b_web.decode("utf-8", "replace"))
+print("WEB:", s_web, m.group(0) if m else "no-title")
+assert s_web == 200
+
+s_apk, h_apk, _ = req("HEAD", "/downloads/DongxiuStore.apk")
+print("APK_DOWNLOAD:", s_apk, "len=", h_apk.get("Content-Length"))
+assert s_apk == 200
 PYEOF
 
 rm -rf "$STAGE"
-echo "DEPLOY_VERIFIED_OK"
+echo "DEPLOY_V21_VERIFIED_OK"

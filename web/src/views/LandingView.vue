@@ -1,0 +1,287 @@
+<template>
+  <div class="landing-page">
+    <!-- 顶部栏 -->
+    <header class="landing-header">
+      <div class="brand">
+        <img src="/logo.png" alt="东秀商品管理" class="brand-logo" />
+        <div>
+          <div class="brand-title">东秀商品管理</div>
+          <div class="brand-sub">多商家 · 多门店 · 网页与安卓双端同步</div>
+        </div>
+      </div>
+      <div class="row-gap">
+        <button class="btn btn-outline" @click="openAuth('login')">商家登录</button>
+        <button class="btn btn-primary" @click="openAuth('register')">手机号注册</button>
+      </div>
+    </header>
+
+    <!-- 首屏介绍 + 下载 -->
+    <section class="hero-section">
+      <div class="hero-content">
+        <span class="hero-badge">v{{ store.appInfo?.version || '2.1.0' }} · 网页端 + 原生 Android</span>
+        <h1 class="hero-title">轻量、好用的门店商品管理与扫码收银工具</h1>
+        <p class="hero-desc">
+          一套系统同时覆盖电脑网页与安卓手机：拍照建档、条码连续扫码收银、自动计算利润与毛利率、单商家多门店独立管理、多商家数据物理隔离，断网也能正常收银查价。
+        </p>
+        <div class="hero-actions">
+          <a
+            v-if="!store.isNative && store.appInfo?.available"
+            :href="apkUrl"
+            download="DongxiuStore.apk"
+            class="btn btn-primary btn-lg"
+          >
+            📱 下载新版安卓 APK（{{ (store.appInfo.size / 1048576).toFixed(1) }} MB）
+          </a>
+          <button class="btn btn-outline btn-lg" @click="openAuth('login')">
+            🔐 登录网页工作台
+          </button>
+          <button v-if="store.isNative" class="btn btn-outline btn-lg" @click="enterOfflineGuestMode">
+            📴 先本地离线使用
+          </button>
+        </div>
+        <p v-if="!store.isNative && store.appInfo?.available" class="muted-sm" style="margin-top: 10px">
+          Android 6.0 及以上可用 · 更新时间：{{ store.appInfo.updatedAt }}
+        </p>
+      </div>
+
+      <!-- 右侧直接内嵌登录 / 手机号注册卡片 -->
+      <div id="auth-card" class="card auth-card">
+        <div class="auth-tabs">
+          <button :class="['auth-tab', authMode === 'login' && 'active']" @click="authMode = 'login'">
+            商家登录
+          </button>
+          <button :class="['auth-tab', authMode === 'register' && 'active']" @click="authMode = 'register'">
+            手机号注册
+          </button>
+        </div>
+
+        <!-- 登录表单 -->
+        <form v-if="authMode === 'login'" class="auth-form" @submit.prevent="onLogin">
+          <div class="form-item">
+            <label class="field-label">手机号或用户名</label>
+            <input
+              v-model="loginForm.account"
+              type="text"
+              class="input"
+              placeholder="请输入 11 位手机号或用户名"
+              autocomplete="username"
+              required
+            />
+          </div>
+          <div class="form-item">
+            <label class="field-label">登录密码</label>
+            <input
+              v-model="loginForm.password"
+              type="password"
+              class="input"
+              placeholder="请输入密码"
+              autocomplete="current-password"
+              required
+            />
+          </div>
+          <button type="submit" class="btn btn-primary btn-lg" style="width: 100%" :disabled="submitting">
+            {{ submitting ? '登录中...' : '登录进入门店' }}
+          </button>
+          <p class="muted-sm" style="text-align: center; margin: 6px 0 0">
+            不同商家账号数据完全隔离，登录后自动加载您旗下的门店与商品
+          </p>
+        </form>
+
+        <!-- 手机号注册表单 -->
+        <form v-else class="auth-form" @submit.prevent="onRegister">
+          <div class="form-item">
+            <label class="field-label">商家 / 店铺名称</label>
+            <input
+              v-model="regForm.merchantName"
+              type="text"
+              class="input"
+              placeholder="例如：顺鑫便利店"
+              maxlength="20"
+              required
+            />
+          </div>
+          <div class="form-item">
+            <label class="field-label">手机号 <span class="req">*</span></label>
+            <div class="row-gap">
+              <input
+                v-model="regForm.phone"
+                type="tel"
+                maxlength="11"
+                class="input"
+                placeholder="请输入 11 位手机号"
+                required
+              />
+              <button
+                type="button"
+                class="btn btn-outline"
+                style="white-space: nowrap"
+                :disabled="cooldown > 0 || sendingCode"
+                @click="onSendCode"
+              >
+                {{ cooldown > 0 ? `${cooldown}s` : '获取验证码' }}
+              </button>
+            </div>
+          </div>
+
+          <div v-if="devCodeTip" class="dev-code-box">
+            {{ devCodeTip }}
+          </div>
+
+          <div class="form-item">
+            <label class="field-label">短信验证码 <span class="req">*</span></label>
+            <input
+              v-model="regForm.code"
+              type="text"
+              maxlength="6"
+              inputmode="numeric"
+              class="input"
+              placeholder="请输入 6 位验证码"
+              required
+            />
+          </div>
+
+          <div class="form-item">
+            <label class="field-label">登录密码（至少 6 位） <span class="req">*</span></label>
+            <input
+              v-model="regForm.password"
+              type="password"
+              class="input"
+              placeholder="请设置登录密码"
+              minlength="6"
+              required
+            />
+          </div>
+
+          <button type="submit" class="btn btn-primary btn-lg" style="width: 100%" :disabled="submitting">
+            {{ submitting ? '注册中...' : '立即注册并创建空白门店' }}
+          </button>
+          <p class="muted-sm" style="text-align: center; margin: 6px 0 0">
+            新注册商家默认分配独立空白门店，不与其他账号共享或同步数据
+          </p>
+        </form>
+      </div>
+    </section>
+
+    <!-- 核心功能介绍 -->
+    <section class="features-section">
+      <h2 class="section-heading">核心能力</h2>
+      <div class="features-grid">
+        <div class="card feature-item">
+          <div class="f-icon">🏪</div>
+          <h3>多商家隔离 &amp; 单商家多门店</h3>
+          <p>每个商家拥有独立账号与物理隔离的数据空间；同一商家可一键开设多家分店，支持空白建店或复制总店商品。</p>
+        </div>
+        <div class="card feature-item">
+          <div class="f-icon">📷</div>
+          <h3>拍照建档 &amp; 自动算毛利</h3>
+          <p>手机拍照自动压缩上传、扫码查重防漏录，自动计算单品利润与毛利率，支持自定义规格属性与分类排序。</p>
+        </div>
+        <div class="card feature-item">
+          <div class="f-icon">🛒</div>
+          <h3>连续扫码收银 &amp; 流水统计</h3>
+          <p>支持手机摄像头连续扫码和电脑 USB 扫码枪录入，可临时改价、自动扣减库存，并实时统计当日营业额与毛利。</p>
+        </div>
+        <div class="card feature-item">
+          <div class="f-icon">☁️</div>
+          <h3>离线可用 &amp; 多版本云备份</h3>
+          <p>安卓端支持本地离线缓存图文，断网照常查价收银；网页端支持一键切换历史备份、导出 Excel/CSV 清单。</p>
+        </div>
+      </div>
+    </section>
+
+    <footer class="landing-footer">
+      东秀商品管理系统 · 网页端与安卓客户端由同一云端服务驱动
+    </footer>
+  </div>
+</template>
+
+<script setup>
+import { ref, reactive, computed, onBeforeUnmount } from 'vue';
+import { api } from '../utils/api.js';
+import {
+  store,
+  loginWithAccount,
+  registerWithPhone,
+  enterOfflineGuestMode,
+  showToast,
+} from '../utils/store.js';
+
+const authMode = ref('login');
+const submitting = ref(false);
+const sendingCode = ref(false);
+const cooldown = ref(0);
+const devCodeTip = ref('');
+let timer = null;
+
+const loginForm = reactive({ account: '', password: '' });
+const regForm = reactive({ merchantName: '', phone: '', code: '', password: '' });
+
+const apkUrl = computed(() => {
+  const b = String(store.apiBase || '').replace(/\/+$/, '');
+  return `${b}${store.appInfo?.url || '/downloads/DongxiuStore.apk'}`;
+});
+
+function openAuth(mode) {
+  authMode.value = mode;
+  document.getElementById('auth-card')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+async function onSendCode() {
+  const phone = regForm.phone.trim();
+  if (!/^1[3-9]\d{9}$/.test(phone)) {
+    return showToast('请输入正确的 11 位手机号', 'error');
+  }
+  sendingCode.value = true;
+  devCodeTip.value = '';
+  try {
+    const res = await api.sendCode(store.apiBase, { phone, purpose: 'register' });
+    if (res.data?.devMode && res.data?.devCode) {
+      devCodeTip.value = `暂未接入短信通道 · 本次临时验证码：${res.data.devCode}（5分钟内有效）`;
+      regForm.code = res.data.devCode;
+    }
+    showToast(res.message || '验证码已发送', 'success');
+    cooldown.value = 60;
+    clearInterval(timer);
+    timer = setInterval(() => {
+      cooldown.value -= 1;
+      if (cooldown.value <= 0) clearInterval(timer);
+    }, 1000);
+  } catch (err) {
+    showToast(err.message || '发送失败', 'error');
+  } finally {
+    sendingCode.value = false;
+  }
+}
+
+async function onLogin() {
+  submitting.value = true;
+  try {
+    await loginWithAccount({
+      account: loginForm.account.trim(),
+      password: loginForm.password,
+    });
+  } catch (err) {
+    showToast(err.message || '登录失败', 'error');
+  } finally {
+    submitting.value = false;
+  }
+}
+
+async function onRegister() {
+  submitting.value = true;
+  try {
+    await registerWithPhone({
+      merchantName: regForm.merchantName.trim(),
+      phone: regForm.phone.trim(),
+      code: regForm.code.trim(),
+      password: regForm.password,
+    });
+  } catch (err) {
+    showToast(err.message || '注册失败', 'error');
+  } finally {
+    submitting.value = false;
+  }
+}
+
+onBeforeUnmount(() => clearInterval(timer));
+</script>

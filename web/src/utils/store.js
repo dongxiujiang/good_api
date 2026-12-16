@@ -1,4 +1,4 @@
-import { reactive, ref } from 'vue';
+import { reactive } from 'vue';
 import { Capacitor } from '@capacitor/core';
 import { api, getDefaultApiBase } from './api.js';
 import { kvGet, kvSet, saveLocalImage, getLocalImage, deleteLocalImage, renameLocalImage } from './db.js';
@@ -16,25 +16,29 @@ export const store = reactive({
   ready: false,
   isNative: Capacitor.isNativePlatform(),
   apiBase: getDefaultApiBase(),
-  // 网页端默认开启在线自动保存；安卓端默认离线优先，可一键同步云端
   autoCloudSave: !Capacitor.isNativePlatform(),
   deductStockOnSale: true,
+
+  // 商家账号与多门店状态
+  user: null,
+  token: '',
+  currentStoreId: '',
+  offlineGuestMode: false, // 仅安卓端未登录时可显式进入纯本地离线模式
 
   activeBackup: '',
   backups: [],
   goodsList: [],
   categories: [...DEFAULT_CATEGORIES],
   sales: [],
-  appInfo: { available: false },
+  appInfo: { available: false, version: '2.1.0' },
 
   serverOnline: false,
   syncing: false,
   progressText: '',
   progressPercent: 0,
 
-  // 导航与编辑上下文
   activeTab: 'goods', // 'goods' | 'add' | 'settlement' | 'backup'
-  editContext: null, // { mode: 'add'|'edit', id?, code?, imageBlob? }
+  editContext: null,
   previewImageUrl: '',
   previewImageTitle: '',
 
@@ -42,7 +46,7 @@ export const store = reactive({
 });
 
 let toastTimer = null;
-export function showToast(message, type = 'info', duration = 2400) {
+export function showToast(message, type = 'info', duration = 2600) {
   store.toast.message = message;
   store.toast.type = type;
   store.toast.visible = true;
@@ -52,117 +56,297 @@ export function showToast(message, type = 'info', duration = 2400) {
   }, duration);
 }
 
+function getAuthCtx() {
+  return { token: store.token, storeId: store.currentStoreId };
+}
+
+function scopePrefix() {
+  const uid = store.user?.id || 'guest_offline';
+  const sid = store.currentStoreId || 'local';
+  return `${uid}::${sid}`;
+}
+
+function scopedImgKey(name) {
+  return `${scopePrefix()}::${name}`;
+}
+
+export function getCurrentStore() {
+  const list = store.user?.stores || [];
+  return list.find((s) => s.id === store.currentStoreId) || list[0] || null;
+}
+
 export function getImageSrc(goods) {
   const name = normalizeImageName(goods?.image || goods?.imageFileName);
   if (!name) return '';
   if (name.startsWith('data:') || name.startsWith('blob:') || name.startsWith('http://') || name.startsWith('https://')) {
     return name;
   }
-  const cacheKey = `${store.activeBackup || 'local'}::${name}`;
+  const cacheKey = `${scopePrefix()}::${store.activeBackup || 'local'}::${name}`;
   if (imageUrlCache[cacheKey]) return imageUrlCache[cacheKey];
 
-  // 先查本地 IndexedDB（离线优先 / 刚拍的新图）
-  getLocalImage(name).then((blob) => {
+  getLocalImage(scopedImgKey(name)).then((blob) => {
     if (blob) {
       imageUrlCache[cacheKey] = URL.createObjectURL(blob);
-    } else if (store.activeBackup) {
-      imageUrlCache[cacheKey] = api.imageUrl(store.apiBase, store.activeBackup, name);
+    } else if (store.activeBackup && store.user) {
+      imageUrlCache[cacheKey] = api.imageUrl(store.apiBase, {
+        backupName: store.activeBackup,
+        filename: name,
+        storeId: store.currentStoreId,
+        token: store.isNative ? store.token : '',
+      });
     }
   });
 
-  if (store.activeBackup) {
-    return api.imageUrl(store.apiBase, store.activeBackup, name);
+  if (store.activeBackup && store.user) {
+    return api.imageUrl(store.apiBase, {
+      backupName: store.activeBackup,
+      filename: name,
+      storeId: store.currentStoreId,
+      token: store.isNative ? store.token : '',
+    });
   }
   return '';
 }
 
 export async function setLocalImageCache(name, blob) {
-  await saveLocalImage(name, blob);
+  await saveLocalImage(scopedImgKey(name), blob);
   const url = URL.createObjectURL(blob);
-  const key1 = `${store.activeBackup || 'local'}::${name}`;
-  const key2 = `local::${name}`;
-  imageUrlCache[key1] = url;
-  imageUrlCache[key2] = url;
+  const key = `${scopePrefix()}::${store.activeBackup || 'local'}::${name}`;
+  imageUrlCache[key] = url;
 }
 
-async function persistLocal() {
-  await kvSet('goods_data', store.goodsList);
-  await kvSet('categories', store.categories);
-  await kvSet('sales', store.sales);
-  await kvSet('settings', {
+async function persistGlobalSettings() {
+  await kvSet('global_settings_v21', {
     apiBase: store.apiBase,
-    activeBackup: store.activeBackup,
+    token: store.token,
+    currentStoreId: store.currentStoreId,
     autoCloudSave: store.autoCloudSave,
     deductStockOnSale: store.deductStockOnSale,
   });
 }
 
+async function persistScopedData() {
+  const p = scopePrefix();
+  await kvSet(`${p}::goods_data`, store.goodsList);
+  await kvSet(`${p}::categories`, store.categories);
+  await kvSet(`${p}::sales`, store.sales);
+  await kvSet(`${p}::activeBackup`, store.activeBackup);
+  await persistGlobalSettings();
+}
+
+async function loadScopedLocalData() {
+  const p = scopePrefix();
+  const localGoods = await kvGet(`${p}::goods_data`, []);
+  const localCats = await kvGet(`${p}::categories`, DEFAULT_CATEGORIES);
+  const localSales = await kvGet(`${p}::sales`, []);
+  const localBackup = await kvGet(`${p}::activeBackup`, '');
+  store.goodsList = Array.isArray(localGoods) ? localGoods : [];
+  store.categories = Array.isArray(localCats) && localCats.length ? localCats : [...DEFAULT_CATEGORIES];
+  store.sales = Array.isArray(localSales) ? localSales : [];
+  store.activeBackup = typeof localBackup === 'string' ? localBackup : '';
+}
+
 let cloudSaveTimer = null;
 function scheduleCloudSave() {
-  if (!store.autoCloudSave || !store.activeBackup || !store.serverOnline) return;
+  if (!store.user || !store.autoCloudSave || !store.serverOnline) return;
+  const targetName = store.activeBackup || 'default';
   clearTimeout(cloudSaveTimer);
   cloudSaveTimer = setTimeout(() => {
-    saveCurrentToCloud({ silent: true }).catch(() => {});
+    saveCurrentToCloud({ backupName: targetName, silent: true }).catch(() => {});
   }, 800);
 }
 
 export async function initStore() {
-  const savedSettings = await kvGet('settings', null);
-  if (savedSettings) {
-    if (typeof savedSettings.apiBase === 'string' && (store.isNative || savedSettings.apiBase !== '')) {
-      store.apiBase = savedSettings.apiBase;
+  const saved = await kvGet('global_settings_v21', null);
+  if (saved) {
+    if (typeof saved.apiBase === 'string' && (store.isNative || saved.apiBase !== '')) {
+      store.apiBase = saved.apiBase;
     }
-    if (typeof savedSettings.activeBackup === 'string') store.activeBackup = savedSettings.activeBackup;
-    if (typeof savedSettings.autoCloudSave === 'boolean') store.autoCloudSave = savedSettings.autoCloudSave;
-    if (typeof savedSettings.deductStockOnSale === 'boolean') store.deductStockOnSale = savedSettings.deductStockOnSale;
+    if (typeof saved.token === 'string') store.token = saved.token;
+    if (typeof saved.currentStoreId === 'string') store.currentStoreId = saved.currentStoreId;
+    if (typeof saved.autoCloudSave === 'boolean') store.autoCloudSave = saved.autoCloudSave;
+    if (typeof saved.deductStockOnSale === 'boolean') store.deductStockOnSale = saved.deductStockOnSale;
   }
 
-  const localGoods = await kvGet('goods_data', []);
-  const localCats = await kvGet('categories', DEFAULT_CATEGORIES);
-  const localSales = await kvGet('sales', []);
-  store.goodsList = Array.isArray(localGoods) ? localGoods : [];
-  store.categories = Array.isArray(localCats) && localCats.length ? localCats : [...DEFAULT_CATEGORIES];
-  store.sales = Array.isArray(localSales) ? localSales : [];
-  store.ready = true;
+  // 拉取服务器健康状态、APK 信息与登录会话
+  try {
+    await api.health(store.apiBase);
+    store.serverOnline = true;
+    api.getAppInfo(store.apiBase).then((info) => {
+      store.appInfo = info.data || { available: false, version: '2.1.0' };
+    }).catch(() => {});
 
-  // 后台检测服务器状态并加载备份列表
-  await refreshServerState({ autoLoadWebBackup: !store.isNative });
+    const meRes = await api.me(store.apiBase, store.token);
+    if (meRes.data?.authenticated && meRes.data?.user) {
+      store.user = meRes.data.user;
+      if (meRes.data.token) store.token = meRes.data.token;
+      ensureValidCurrentStore();
+      await loadScopedLocalData();
+      await refreshServerState({ autoLoadWebBackup: !store.isNative });
+    } else {
+      store.user = null;
+      store.token = '';
+      await persistGlobalSettings();
+    }
+  } catch {
+    store.serverOnline = false;
+  }
+
+  store.ready = true;
+}
+
+function ensureValidCurrentStore() {
+  const list = store.user?.stores || [];
+  if (list.length === 0) {
+    store.currentStoreId = '';
+    return;
+  }
+  if (!list.some((s) => s.id === store.currentStoreId)) {
+    store.currentStoreId = list[0].id;
+  }
+}
+
+export async function loginWithAccount({ account, password }) {
+  const res = await api.login(store.apiBase, { account, password });
+  store.user = res.data.user;
+  store.token = res.data.token;
+  store.offlineGuestMode = false;
+  store.serverOnline = true;
+  ensureValidCurrentStore();
+  store.activeTab = 'goods';
+  await persistGlobalSettings();
+  await loadScopedLocalData();
+  await refreshServerState({ autoLoadWebBackup: true });
+  showToast(`欢迎回来，${store.user.merchantName}`, 'success');
+}
+
+export async function registerWithPhone({ phone, code, password, merchantName, username }) {
+  const res = await api.register(store.apiBase, { phone, code, password, merchantName, username });
+  store.user = res.data.user;
+  store.token = res.data.token;
+  store.offlineGuestMode = false;
+  store.serverOnline = true;
+  ensureValidCurrentStore();
+  store.goodsList = [];
+  store.categories = [...DEFAULT_CATEGORIES];
+  store.sales = [];
+  store.backups = [];
+  store.activeBackup = '';
+  store.activeTab = 'goods';
+  await persistScopedData();
+  await refreshServerState({ autoLoadWebBackup: false });
+  showToast('注册成功，已进入您的专属空白门店', 'success');
+}
+
+export async function logoutAccount() {
+  try {
+    if (store.serverOnline) await api.logout(store.apiBase, store.token);
+  } catch {}
+  store.user = null;
+  store.token = '';
+  store.currentStoreId = '';
+  store.backups = [];
+  store.goodsList = [];
+  store.sales = [];
+  store.activeBackup = '';
+  store.offlineGuestMode = false;
+  store.activeTab = 'goods';
+  await persistGlobalSettings();
+  showToast('已退出登录', 'info');
+}
+
+export async function enterOfflineGuestMode() {
+  store.offlineGuestMode = true;
+  store.activeTab = 'goods';
+  await loadScopedLocalData();
+}
+
+export async function switchStore(storeId) {
+  if (!store.user || !storeId || storeId === store.currentStoreId) return;
+  store.currentStoreId = storeId;
+  store.backups = [];
+  store.goodsList = [];
+  store.sales = [];
+  store.activeBackup = '';
+  await persistGlobalSettings();
+  await loadScopedLocalData();
+  await refreshServerState({ autoLoadWebBackup: true });
+  const cur = getCurrentStore();
+  showToast(`已切换至门店：${cur?.name || storeId}`, 'success');
+}
+
+export async function createNewStore({ name, copyFromStoreId = '' }) {
+  const res = await api.createStore(store.apiBase, store.token, { name, copyFromStoreId });
+  store.user.stores = res.data.stores;
+  await switchStore(res.data.store.id);
+}
+
+export async function renameStoreById(storeId, name) {
+  const res = await api.renameStore(store.apiBase, store.token, { storeId, name });
+  store.user.stores = res.data.stores;
+  showToast('门店名称已更新', 'success');
+}
+
+export async function deleteStoreById(storeId) {
+  const res = await api.deleteStore(store.apiBase, store.token, { storeId });
+  store.user.stores = res.data.stores;
+  if (store.currentStoreId === storeId) {
+    ensureValidCurrentStore();
+    await loadScopedLocalData();
+    await refreshServerState({ autoLoadWebBackup: true });
+  }
+  showToast(res.message || '门店已删除', 'success');
 }
 
 export async function refreshServerState({ autoLoadWebBackup = false } = {}) {
   try {
     await api.health(store.apiBase);
     store.serverOnline = true;
-    const res = await api.listBackups(store.apiBase);
-    store.backups = Array.isArray(res.data) ? res.data : [];
-
-    // 获取 APK 下载信息 & 云端流水
     api.getAppInfo(store.apiBase).then((info) => {
-      store.appInfo = info.data || { available: false };
+      store.appInfo = info.data || { available: false, version: '2.1.0' };
     }).catch(() => {});
 
-    api.listSales(store.apiBase).then((sRes) => {
-      if (Array.isArray(sRes.data) && sRes.data.length > 0) {
+    if (!store.user) return;
+    const ctx = getAuthCtx();
+    const res = await api.listBackups(store.apiBase, ctx);
+    store.backups = Array.isArray(res.data) ? res.data : [];
+
+    api.listSales(store.apiBase, ctx).then((sRes) => {
+      if (Array.isArray(sRes.data)) {
         const map = new Map();
         for (const item of [...sRes.data, ...store.sales]) {
           if (item && item.id && !map.has(item.id)) map.set(item.id, item);
         }
         store.sales = Array.from(map.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)).slice(0, 300);
-        kvSet('sales', store.sales).catch(() => {});
+        kvSet(`${scopePrefix()}::sales`, store.sales).catch(() => {});
       }
     }).catch(() => {});
 
-    if (autoLoadWebBackup && store.backups.length > 0) {
-      const target =
-        (store.activeBackup && store.backups.find((b) => b.name === store.activeBackup)?.name) ||
-        res.activeBackup ||
-        store.backups[0].name;
-      if (target) {
-        await loadBackupFromCloud(target, { mode: 'replace', downloadImages: false, silent: true });
+    if (autoLoadWebBackup) {
+      if (store.backups.length > 0) {
+        const target =
+          (store.activeBackup && store.backups.find((b) => b.name === store.activeBackup)?.name) ||
+          res.activeBackup ||
+          store.backups[0].name;
+        if (target) {
+          await loadBackupFromCloud(target, { mode: 'replace', downloadImages: false, silent: true });
+        }
+      } else {
+        // 空白新门店：确保不残留旧数据
+        store.goodsList = [];
+        store.categories = [...DEFAULT_CATEGORIES];
+        store.activeBackup = '';
+        await persistScopedData();
       }
     }
-  } catch {
-    store.serverOnline = false;
+  } catch (err) {
+    if (err?.status === 401) {
+      store.user = null;
+      store.token = '';
+      await persistGlobalSettings();
+    } else {
+      store.serverOnline = false;
+    }
   }
 }
 
@@ -177,9 +361,9 @@ export async function upsertGoods(payload, imageBlob = null) {
   const id = isEdit ? payload.id : generateGoodsId();
   const { profit, profitRate } = computeProfit(payload.price, payload.purchasePrice);
 
-  let imageName = normalizeImageName(payload.image);
+  const imageName = normalizeImageName(payload.image || payload.imageFileName);
   const prevGoods = isEdit ? store.goodsList.find((g) => g.id === id) : null;
-  const oldImageName = normalizeImageName(prevGoods?.image);
+  const oldImageName = normalizeImageName(prevGoods?.image || prevGoods?.imageFileName);
 
   const normalized = {
     id,
@@ -192,41 +376,45 @@ export async function upsertGoods(payload, imageBlob = null) {
     stock: payload.stock === '' || payload.stock === null || payload.stock === undefined ? '' : String(payload.stock).trim(),
     category: String(payload.category || '').trim(),
     customAttrs: Array.isArray(payload.customAttrs)
-      ? payload.customAttrs.filter((a) => a && (String(a.key || '').trim() || String(a.value || '').trim()))
+      ? payload.customAttrs
+          .filter((a) => a && (String(a.key || '').trim() || String(a.value || '').trim()))
           .map((a) => ({ key: String(a.key || '').trim(), value: String(a.value || '').trim() }))
       : [],
     image: imageName,
+    imageFileName: imageName,
   };
+
+  const targetBackup = store.activeBackup || 'default';
 
   if (imageBlob) {
     const targetName = generateImageFileName(normalized);
     if (oldImageName && oldImageName !== targetName) {
-      await deleteLocalImage(oldImageName);
+      await deleteLocalImage(scopedImgKey(oldImageName));
     }
     await setLocalImageCache(targetName, imageBlob);
     normalized.image = targetName;
+    normalized.imageFileName = targetName;
 
-    // 在线模式下直接上传新图片到当前工作库
-    if (store.autoCloudSave && store.activeBackup && store.serverOnline) {
-      api.uploadImage(store.apiBase, {
-        backupName: store.activeBackup,
+    if (store.user && store.autoCloudSave && store.serverOnline) {
+      api.uploadImage(store.apiBase, getAuthCtx(), {
+        backupName: targetBackup,
         goodsId: id,
         file: imageBlob,
         filename: targetName,
       }).catch(() => {});
     }
   } else if (imageName && oldImageName && imageName === oldImageName) {
-    // 商品改名时同步重命名本地图片（兼容旧版）
     const expectedName = generateImageFileName(normalized);
-    const localBlob = await getLocalImage(oldImageName);
+    const localBlob = await getLocalImage(scopedImgKey(oldImageName));
     if (localBlob && expectedName !== oldImageName) {
-      await renameLocalImage(oldImageName, expectedName);
+      await renameLocalImage(scopedImgKey(oldImageName), scopedImgKey(expectedName));
       normalized.image = expectedName;
+      normalized.imageFileName = expectedName;
       const url = URL.createObjectURL(localBlob);
-      imageUrlCache[`${store.activeBackup || 'local'}::${expectedName}`] = url;
-      if (store.autoCloudSave && store.activeBackup && store.serverOnline) {
-        api.uploadImage(store.apiBase, {
-          backupName: store.activeBackup,
+      imageUrlCache[`${scopePrefix()}::${targetBackup}::${expectedName}`] = url;
+      if (store.user && store.autoCloudSave && store.serverOnline) {
+        api.uploadImage(store.apiBase, getAuthCtx(), {
+          backupName: targetBackup,
           goodsId: id,
           file: localBlob,
           filename: expectedName,
@@ -234,7 +422,7 @@ export async function upsertGoods(payload, imageBlob = null) {
       }
     }
   } else if (!imageName && oldImageName) {
-    await deleteLocalImage(oldImageName);
+    await deleteLocalImage(scopedImgKey(oldImageName));
   }
 
   if (isEdit) {
@@ -244,40 +432,39 @@ export async function upsertGoods(payload, imageBlob = null) {
     store.goodsList.unshift(normalized);
   }
 
-  await persistLocal();
+  await persistScopedData();
   scheduleCloudSave();
   return normalized;
 }
 
 export async function deleteGoodsById(id) {
   const target = store.goodsList.find((g) => g.id === id);
-  if (target?.image) {
-    await deleteLocalImage(normalizeImageName(target.image));
-  }
+  const img = normalizeImageName(target?.image || target?.imageFileName);
+  if (img) await deleteLocalImage(scopedImgKey(img));
   store.goodsList = store.goodsList.filter((g) => g.id !== id);
-  await persistLocal();
+  await persistScopedData();
   scheduleCloudSave();
 }
 
 export async function deleteGoodsByCategory(category) {
-  const targets = category === 'all'
-    ? [...store.goodsList]
-    : store.goodsList.filter((g) => (g.category || '') === category);
+  const targets =
+    category === 'all'
+      ? [...store.goodsList]
+      : store.goodsList.filter((g) => (g.category || '') === category);
   store.syncing = true;
   store.progressPercent = 0;
   try {
     for (let i = 0; i < targets.length; i++) {
-      const g = targets[i];
-      if (g.image) await deleteLocalImage(normalizeImageName(g.image));
+      const img = normalizeImageName(targets[i]?.image || targets[i]?.imageFileName);
+      if (img) await deleteLocalImage(scopedImgKey(img));
       store.progressPercent = Math.round(((i + 1) / Math.max(1, targets.length)) * 100);
       store.progressText = `正在删除 ${i + 1}/${targets.length}`;
     }
-    if (category === 'all') {
-      store.goodsList = [];
-    } else {
-      store.goodsList = store.goodsList.filter((g) => (g.category || '') !== category);
-    }
-    await persistLocal();
+    store.goodsList =
+      category === 'all'
+        ? []
+        : store.goodsList.filter((g) => (g.category || '') !== category);
+    await persistScopedData();
     scheduleCloudSave();
     showToast(`已删除 ${targets.length} 件商品`, 'success');
   } finally {
@@ -292,7 +479,7 @@ export async function recalculateAllProfits() {
     const { profit, profitRate } = computeProfit(g.price, g.purchasePrice);
     return { ...g, profit, profitRate };
   });
-  await persistLocal();
+  await persistScopedData();
   scheduleCloudSave();
   showToast(`已重新计算 ${store.goodsList.length} 件商品利润与毛利率`, 'success');
 }
@@ -304,7 +491,7 @@ export async function saveCategoriesList(nextCats, removedName = null) {
       g.category === removedName ? { ...g, category: '' } : g
     );
   }
-  await persistLocal();
+  await persistScopedData();
   scheduleCloudSave();
 }
 
@@ -332,9 +519,7 @@ export async function recordSale(cartItems, { deductStock = store.deductStockOnS
 
   if (deductStock) {
     const qtyMap = new Map();
-    for (const it of items) {
-      qtyMap.set(it.id, (qtyMap.get(it.id) || 0) + it.quantity);
-    }
+    for (const it of items) qtyMap.set(it.id, (qtyMap.get(it.id) || 0) + it.quantity);
     store.goodsList = store.goodsList.map((g) => {
       if (!qtyMap.has(g.id)) return g;
       const current = parseInt(g.stock, 10);
@@ -345,7 +530,7 @@ export async function recordSale(cartItems, { deductStock = store.deductStockOnS
 
   const entry = {
     id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-    backupName: store.activeBackup || 'local',
+    backupName: store.activeBackup || 'default',
     createdAt: Date.now(),
     time: new Date().toLocaleString(),
     totalPrice: Number(totalPrice.toFixed(2)),
@@ -357,34 +542,34 @@ export async function recordSale(cartItems, { deductStock = store.deductStockOnS
 
   store.sales.unshift(entry);
   store.sales = store.sales.slice(0, 300);
-  await persistLocal();
+  await persistScopedData();
   if (deductStock) scheduleCloudSave();
 
-  if (store.serverOnline) {
-    api.addSale(store.apiBase, entry).catch(() => {});
+  if (store.user && store.serverOnline) {
+    api.addSale(store.apiBase, getAuthCtx(), entry).catch(() => {});
   }
   return entry;
 }
 
 export async function clearSalesHistory() {
   store.sales = [];
-  await persistLocal();
+  await persistScopedData();
 }
 
-/** 从云端加载/导入备份（mode: 'replace' 覆盖切换 | 'merge' 按id合并兼容旧版） */
 export async function loadBackupFromCloud(
   backupName,
   { mode = 'merge', downloadImages = false, setAsActive = false, silent = false } = {}
 ) {
+  if (!store.user) throw new Error('请先登录商家账号');
+  const ctx = getAuthCtx();
   store.syncing = true;
   store.progressText = `正在拉取备份「${backupName}」...`;
   store.progressPercent = 10;
   try {
-    const res = await api.downloadBackup(store.apiBase, backupName);
+    const res = await api.downloadBackup(store.apiBase, ctx, backupName);
     const cloudGoods = Array.isArray(res.data?.goodsList) ? res.data.goodsList : [];
     const cloudCats = Array.isArray(res.data?.categories) ? res.data.categories : [];
 
-    // 规范化图片名为纯文件名，兼容旧备份的 imageFileName 字段并修复历史 NaN 毛利率显示
     const normalizedCloud = cloudGoods.map((g) => {
       const imgName = normalizeImageName(g.image || g.imageFileName);
       return {
@@ -409,21 +594,25 @@ export async function loadBackupFromCloud(
 
     store.activeBackup = backupName;
     if (setAsActive && store.serverOnline) {
-      await api.setActiveBackup(store.apiBase, backupName).catch(() => {});
+      await api.setActiveBackup(store.apiBase, ctx, backupName).catch(() => {});
     }
 
-    // 安卓离线模式可选批量缓存图片到本地 IndexedDB
     if (downloadImages) {
       const withImg = normalizedCloud.filter((g) => g.image);
       for (let i = 0; i < withImg.length; i++) {
         const imgName = withImg[i].image;
         store.progressText = `缓存图片 ${i + 1}/${withImg.length}`;
         store.progressPercent = 20 + Math.round(((i + 1) / Math.max(1, withImg.length)) * 80);
-        const exists = await getLocalImage(imgName);
+        const exists = await getLocalImage(scopedImgKey(imgName));
         if (!exists) {
           try {
-            const url = api.imageUrl(store.apiBase, backupName, imgName);
-            const r = await fetch(url);
+            const url = api.imageUrl(store.apiBase, {
+              backupName,
+              filename: imgName,
+              storeId: store.currentStoreId,
+              token: store.isNative ? store.token : '',
+            });
+            const r = await fetch(url, { credentials: 'include' });
             if (r.ok) {
               const blob = await r.blob();
               await setLocalImageCache(imgName, blob);
@@ -433,10 +622,8 @@ export async function loadBackupFromCloud(
       }
     }
 
-    await persistLocal();
-    if (!silent) {
-      showToast(`已加载「${backupName}」（共 ${store.goodsList.length} 件商品）`, 'success');
-    }
+    await persistScopedData();
+    if (!silent) showToast(`已加载「${backupName}」（共 ${store.goodsList.length} 件商品）`, 'success');
   } catch (err) {
     if (!silent) showToast(`加载失败：${err.message}`, 'error');
     throw err;
@@ -447,11 +634,12 @@ export async function loadBackupFromCloud(
   }
 }
 
-/** 上传当前数据与本地图片到云端备份（100% 兼容旧版格式） */
-export async function saveCurrentToCloud({ backupName = store.activeBackup, uploadImages = false, silent = false } = {}) {
+export async function saveCurrentToCloud({ backupName = store.activeBackup || 'default', uploadImages = false, silent = false } = {}) {
+  if (!store.user) throw new Error('请先登录商家账号');
   const name = String(backupName || '').trim();
   if (!name) throw new Error('请填写备份名称');
 
+  const ctx = getAuthCtx();
   if (!silent) {
     store.syncing = true;
     store.progressText = `正在保存数据到「${name}」...`;
@@ -476,7 +664,7 @@ export async function saveCurrentToCloud({ backupName = store.activeBackup, uplo
       };
     });
 
-    await api.uploadBackup(store.apiBase, {
+    await api.uploadBackup(store.apiBase, ctx, {
       backupName: name,
       goodsList: cleanGoods,
       categories: store.categories,
@@ -488,10 +676,10 @@ export async function saveCurrentToCloud({ backupName = store.activeBackup, uplo
         const g = withImg[i];
         store.progressText = `上传图片 ${i + 1}/${withImg.length}`;
         store.progressPercent = 25 + Math.round(((i + 1) / Math.max(1, withImg.length)) * 75);
-        const blob = await getLocalImage(g.image);
+        const blob = await getLocalImage(scopedImgKey(g.image));
         if (blob) {
           try {
-            await api.uploadImage(store.apiBase, {
+            await api.uploadImage(store.apiBase, ctx, {
               backupName: name,
               goodsId: g.id,
               file: blob,
@@ -503,8 +691,8 @@ export async function saveCurrentToCloud({ backupName = store.activeBackup, uplo
     }
 
     store.activeBackup = name;
-    await persistLocal();
-    const res = await api.listBackups(store.apiBase).catch(() => null);
+    await persistScopedData();
+    const res = await api.listBackups(store.apiBase, ctx).catch(() => null);
     if (res?.data) store.backups = res.data;
 
     if (!silent) showToast(`已同步到云端「${name}」`, 'success');
@@ -521,10 +709,10 @@ export async function saveCurrentToCloud({ backupName = store.activeBackup, uplo
 }
 
 export async function deleteCloudBackup(name, password) {
-  await api.deleteBackup(store.apiBase, { name, password });
+  await api.deleteBackup(store.apiBase, getAuthCtx(), { name, password });
   if (store.activeBackup === name) {
     store.activeBackup = '';
-    await persistLocal();
+    await persistScopedData();
   }
   await refreshServerState({ autoLoadWebBackup: false });
   showToast(`已删除备份「${name}」`, 'success');
@@ -532,7 +720,7 @@ export async function deleteCloudBackup(name, password) {
 
 export async function updateSettings(patch) {
   Object.assign(store, patch);
-  await persistLocal();
+  await persistGlobalSettings();
 }
 
 export function openAddPage(ctx = { mode: 'add' }) {
