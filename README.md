@@ -58,6 +58,23 @@ cd android
   ```
 - 容器启动时，`server.js` 会自动比对镜像内置 `/app/bundled/DongxiuStore.apk` 与挂载卷 `/app/data/downloads/DongxiuStore.apk` 的 SHA-256，有更新时自动原子覆盖（同步更新 `apk-meta.json`，绝不触碰 `backups/` 与 `merchants/`）。
 
+### QQ 邮箱验证码配置（注册 / 找回密码 / 改密 / 换绑邮箱）
+
+系统仅保留**邮箱注册**，登录同时支持**邮箱 / 手机号 / 用户名**；主账号 `dongxiu` 启动时自动绑定邮箱 `1289227619@qq.com`，发信邮箱默认也为 `1289227619@qq.com`。
+
+在服务器 `docker-compose.yml` 同级目录创建 `.env`（参考 `.env.example`）：
+
+```env
+SMTP_HOST=smtp.qq.com
+SMTP_PORT=465
+SMTP_SECURE=true
+SMTP_USER=1289227619@qq.com
+SMTP_PASS=你的QQ邮箱16位授权码
+SMTP_FROM=东秀商品管理 <1289227619@qq.com>
+```
+
+> 获取 QQ 邮箱授权码：登录网页版 QQ 邮箱 -> `设置` -> `账号` -> `POP3/IMAP/SMTP/Exchange/CardDAV/CalDAV服务` -> 开启 `POP3/SMTP服务` 生成 16 位授权码。未配置 `SMTP_PASS` 时自动进入本地演示验证码模式；配置好后重启容器（`docker compose up -d`）即发送真实邮件验证码。
+
 ## 自动 CI 打包与 APK 更新
 
 ### 1. 触发与更新流程

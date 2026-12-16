@@ -49,10 +49,10 @@ export const api = {
   me(base, token) {
     return requestJson(base, '/api/auth/me', { token });
   },
-  sendCode(base, { phone, purpose = 'register' }) {
+  sendCode(base, payload) {
     return requestJson(base, '/api/auth/send-code', {
       method: 'POST',
-      body: JSON.stringify({ phone, purpose }),
+      body: JSON.stringify(payload),
     });
   },
   register(base, payload) {
@@ -67,14 +67,27 @@ export const api = {
       body: JSON.stringify({ account, password }),
     });
   },
+  resetPassword(base, { email, code, newPassword }) {
+    return requestJson(base, '/api/auth/reset-password', {
+      method: 'POST',
+      body: JSON.stringify({ email, code, newPassword }),
+    });
+  },
   logout(base, token) {
     return requestJson(base, '/api/auth/logout', { method: 'POST', token });
   },
-  changePassword(base, token, { oldPassword, newPassword }) {
+  changePassword(base, token, payload) {
     return requestJson(base, '/api/auth/change-password', {
       method: 'POST',
       token,
-      body: JSON.stringify({ oldPassword, newPassword }),
+      body: JSON.stringify(payload),
+    });
+  },
+  changeEmail(base, token, { password, newEmail, code }) {
+    return requestJson(base, '/api/auth/change-email', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ password, newEmail, code }),
     });
   },
   changePhone(base, token, { password, newPhone, code }) {

@@ -220,8 +220,8 @@ export async function loginWithAccount({ account, password }) {
   showToast(`欢迎回来，${store.user.merchantName}`, 'success');
 }
 
-export async function registerWithPhone({ phone, code, password, merchantName, username }) {
-  const res = await api.register(store.apiBase, { phone, code, password, merchantName, username });
+export async function registerWithEmail({ email, code, password, merchantName, username }) {
+  const res = await api.register(store.apiBase, { email, code, password, merchantName, username });
   store.user = res.data.user;
   store.token = res.data.token;
   store.offlineGuestMode = false;

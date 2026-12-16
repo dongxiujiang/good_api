@@ -11,7 +11,7 @@
       </div>
       <div class="row-gap">
         <button class="btn btn-outline" @click="openAuth('login')">商家登录</button>
-        <button class="btn btn-primary" @click="openAuth('register')">手机号注册</button>
+        <button class="btn btn-primary" @click="openAuth('register')">邮箱注册</button>
       </div>
     </header>
 
@@ -44,26 +44,29 @@
         </p>
       </div>
 
-      <!-- 右侧直接内嵌登录 / 手机号注册卡片 -->
+      <!-- 右侧直接内嵌登录 / 邮箱注册 / 忘记密码卡片 -->
       <div id="auth-card" class="card auth-card">
         <div class="auth-tabs">
-          <button :class="['auth-tab', authMode === 'login' && 'active']" @click="authMode = 'login'">
+          <button :class="['auth-tab', authMode === 'login' && 'active']" @click="switchMode('login')">
             商家登录
           </button>
-          <button :class="['auth-tab', authMode === 'register' && 'active']" @click="authMode = 'register'">
-            手机号注册
+          <button :class="['auth-tab', authMode === 'register' && 'active']" @click="switchMode('register')">
+            邮箱注册
+          </button>
+          <button :class="['auth-tab', authMode === 'reset' && 'active']" @click="switchMode('reset')">
+            忘记密码
           </button>
         </div>
 
         <!-- 登录表单 -->
         <form v-if="authMode === 'login'" class="auth-form" @submit.prevent="onLogin">
           <div class="form-item">
-            <label class="field-label">手机号或用户名</label>
+            <label class="field-label">邮箱 / 手机号 / 用户名</label>
             <input
               v-model="loginForm.account"
               type="text"
               class="input"
-              placeholder="请输入 11 位手机号或用户名"
+              placeholder="请输入邮箱、手机号或用户名"
               autocomplete="username"
               required
             />
@@ -87,8 +90,8 @@
           </p>
         </form>
 
-        <!-- 手机号注册表单 -->
-        <form v-else class="auth-form" @submit.prevent="onRegister">
+        <!-- 邮箱注册表单 -->
+        <form v-else-if="authMode === 'register'" class="auth-form" @submit.prevent="onRegister">
           <div class="form-item">
             <label class="field-label">商家 / 店铺名称</label>
             <input
@@ -101,14 +104,14 @@
             />
           </div>
           <div class="form-item">
-            <label class="field-label">手机号 <span class="req">*</span></label>
+            <label class="field-label">邮箱地址 <span class="req">*</span></label>
             <div class="row-gap">
               <input
-                v-model="regForm.phone"
-                type="tel"
-                maxlength="11"
+                v-model="regForm.email"
+                type="email"
                 class="input"
-                placeholder="请输入 11 位手机号"
+                placeholder="请输入常用邮箱（如 QQ 邮箱）"
+                autocomplete="email"
                 required
               />
               <button
@@ -116,7 +119,7 @@
                 class="btn btn-outline"
                 style="white-space: nowrap"
                 :disabled="cooldown > 0 || sendingCode"
-                @click="onSendCode"
+                @click="onSendCode('register')"
               >
                 {{ cooldown > 0 ? `${cooldown}s` : '获取验证码' }}
               </button>
@@ -128,14 +131,14 @@
           </div>
 
           <div class="form-item">
-            <label class="field-label">短信验证码 <span class="req">*</span></label>
+            <label class="field-label">邮箱验证码 <span class="req">*</span></label>
             <input
               v-model="regForm.code"
               type="text"
               maxlength="6"
               inputmode="numeric"
               class="input"
-              placeholder="请输入 6 位验证码"
+              placeholder="请输入 6 位邮箱验证码"
               required
             />
           </div>
@@ -148,6 +151,7 @@
               class="input"
               placeholder="请设置登录密码"
               minlength="6"
+              autocomplete="new-password"
               required
             />
           </div>
@@ -157,6 +161,69 @@
           </button>
           <p class="muted-sm" style="text-align: center; margin: 6px 0 0">
             新注册商家默认分配独立空白门店，不与其他账号共享或同步数据
+          </p>
+        </form>
+
+        <!-- 忘记密码 / 邮箱重置密码表单 -->
+        <form v-else class="auth-form" @submit.prevent="onResetPassword">
+          <div class="form-item">
+            <label class="field-label">绑定邮箱 <span class="req">*</span></label>
+            <div class="row-gap">
+              <input
+                v-model="resetForm.email"
+                type="email"
+                class="input"
+                placeholder="请输入已绑定的邮箱地址"
+                autocomplete="email"
+                required
+              />
+              <button
+                type="button"
+                class="btn btn-outline"
+                style="white-space: nowrap"
+                :disabled="cooldown > 0 || sendingCode"
+                @click="onSendCode('reset-password')"
+              >
+                {{ cooldown > 0 ? `${cooldown}s` : '获取验证码' }}
+              </button>
+            </div>
+          </div>
+
+          <div v-if="devCodeTip" class="dev-code-box">
+            {{ devCodeTip }}
+          </div>
+
+          <div class="form-item">
+            <label class="field-label">邮箱验证码 <span class="req">*</span></label>
+            <input
+              v-model="resetForm.code"
+              type="text"
+              maxlength="6"
+              inputmode="numeric"
+              class="input"
+              placeholder="请输入 6 位邮箱验证码"
+              required
+            />
+          </div>
+
+          <div class="form-item">
+            <label class="field-label">设置新密码（至少 6 位） <span class="req">*</span></label>
+            <input
+              v-model="resetForm.newPassword"
+              type="password"
+              class="input"
+              placeholder="请输入新登录密码"
+              minlength="6"
+              autocomplete="new-password"
+              required
+            />
+          </div>
+
+          <button type="submit" class="btn btn-primary btn-lg" style="width: 100%" :disabled="submitting">
+            {{ submitting ? '重置中...' : '确认重置密码' }}
+          </button>
+          <p class="muted-sm" style="text-align: center; margin: 6px 0 0">
+            重置后请使用邮箱、手机号或用户名配合新密码登录
           </p>
         </form>
       </div>
@@ -201,10 +268,12 @@ import { api } from '../utils/api.js';
 import {
   store,
   loginWithAccount,
-  registerWithPhone,
+  registerWithEmail,
   enterOfflineGuestMode,
   showToast,
 } from '../utils/store.js';
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
 const authMode = ref('login');
 const submitting = ref(false);
@@ -214,32 +283,39 @@ const devCodeTip = ref('');
 let timer = null;
 
 const loginForm = reactive({ account: '', password: '' });
-const regForm = reactive({ merchantName: '', phone: '', code: '', password: '' });
+const regForm = reactive({ merchantName: '', email: '', code: '', password: '' });
+const resetForm = reactive({ email: '', code: '', newPassword: '' });
 
 const apkUrl = computed(() => {
   const b = String(store.apiBase || '').replace(/\/+$/, '');
   return `${b}${store.appInfo?.url || '/downloads/DongxiuStore.apk'}`;
 });
 
-function openAuth(mode) {
+function switchMode(mode) {
   authMode.value = mode;
+  devCodeTip.value = '';
+}
+
+function openAuth(mode) {
+  switchMode(mode);
   document.getElementById('auth-card')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
 }
 
-async function onSendCode() {
-  const phone = regForm.phone.trim();
-  if (!/^1[3-9]\d{9}$/.test(phone)) {
-    return showToast('请输入正确的 11 位手机号', 'error');
+async function onSendCode(purpose) {
+  const targetEmail = (purpose === 'register' ? regForm.email : resetForm.email).trim().toLowerCase();
+  if (!EMAIL_RE.test(targetEmail)) {
+    return showToast('请输入正确的邮箱地址', 'error');
   }
   sendingCode.value = true;
   devCodeTip.value = '';
   try {
-    const res = await api.sendCode(store.apiBase, { phone, purpose: 'register' });
+    const res = await api.sendCode(store.apiBase, { email: targetEmail, purpose });
     if (res.data?.devMode && res.data?.devCode) {
-      devCodeTip.value = `暂未接入短信通道 · 本次临时验证码：${res.data.devCode}（5分钟内有效）`;
-      regForm.code = res.data.devCode;
+      devCodeTip.value = `暂未配置邮件授权码 · 本次临时验证码：${res.data.devCode}（5分钟内有效）`;
+      if (purpose === 'register') regForm.code = res.data.devCode;
+      else resetForm.code = res.data.devCode;
     }
-    showToast(res.message || '验证码已发送', 'success');
+    showToast(res.message || '验证码已发送至邮箱', 'success');
     cooldown.value = 60;
     clearInterval(timer);
     timer = setInterval(() => {
@@ -270,14 +346,36 @@ async function onLogin() {
 async function onRegister() {
   submitting.value = true;
   try {
-    await registerWithPhone({
+    await registerWithEmail({
       merchantName: regForm.merchantName.trim(),
-      phone: regForm.phone.trim(),
+      email: regForm.email.trim().toLowerCase(),
       code: regForm.code.trim(),
       password: regForm.password,
     });
   } catch (err) {
     showToast(err.message || '注册失败', 'error');
+  } finally {
+    submitting.value = false;
+  }
+}
+
+async function onResetPassword() {
+  submitting.value = true;
+  try {
+    const email = resetForm.email.trim().toLowerCase();
+    await api.resetPassword(store.apiBase, {
+      email,
+      code: resetForm.code.trim(),
+      newPassword: resetForm.newPassword,
+    });
+    showToast('密码已重置，请使用新密码登录', 'success');
+    loginForm.account = email;
+    loginForm.password = '';
+    resetForm.code = '';
+    resetForm.newPassword = '';
+    switchMode('login');
+  } catch (err) {
+    showToast(err.message || '重置失败', 'error');
   } finally {
     submitting.value = false;
   }

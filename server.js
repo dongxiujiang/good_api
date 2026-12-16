@@ -3,6 +3,7 @@ const express = require('express');
 const cors = require('cors');
 const bodyParser = require('body-parser');
 const multer = require('multer');
+const nodemailer = require('nodemailer');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
@@ -10,8 +11,21 @@ const path = require('path');
 const app = express();
 const PORT = Number(process.env.PORT) || 8080;
 const DELETE_PASSWORD = process.env.DELETE_PASSWORD || 'dongxiu';
+const DEFAULT_ADMIN_EMAIL = '1289227619@qq.com';
 
-// 短信网关配置（预留：未配置时自动进入内置演示验证码模式，配置 webhook 后切真实短信）
+// QQ 邮箱 SMTP 验证码配置（SMTP_PASS 填 QQ 邮箱 16 位授权码；未配置时自动进入演示验证码模式）
+const SMTP_HOST = (process.env.SMTP_HOST || 'smtp.qq.com').trim();
+const SMTP_PORT = Number(process.env.SMTP_PORT || 465);
+const SMTP_SECURE = String(process.env.SMTP_SECURE || (SMTP_PORT === 465 ? 'true' : 'false')).toLowerCase() === 'true';
+const SMTP_USER = (process.env.SMTP_USER || DEFAULT_ADMIN_EMAIL).trim();
+const SMTP_PASS = (process.env.SMTP_PASS || '').trim();
+const SMTP_FROM = (process.env.SMTP_FROM || `东秀商品管理 <${SMTP_USER}>`).trim();
+
+function isEmailConfigured() {
+  return Boolean(SMTP_HOST && SMTP_USER && SMTP_PASS);
+}
+
+// 短信网关配置（历史兼容保留）
 const SMS_PROVIDER = (process.env.SMS_PROVIDER || '').trim().toLowerCase(); // '' | 'webhook'
 const SMS_WEBHOOK_URL = (process.env.SMS_WEBHOOK_URL || '').trim();
 const SMS_WEBHOOK_TOKEN = (process.env.SMS_WEBHOOK_TOKEN || '').trim();
@@ -96,6 +110,14 @@ function isValidPhone(phone) {
   return /^1[3-9]\d{9}$/.test(String(phone || '').trim());
 }
 
+function normalizeEmail(email) {
+  return String(email || '').trim().toLowerCase();
+}
+
+function isValidEmail(email) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(normalizeEmail(email));
+}
+
 function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
   const hash = crypto.scryptSync(String(password), salt, 64).toString('hex');
   return `${salt}:${hash}`;
@@ -149,6 +171,7 @@ function loadUsers() {
       {
         id: 'merchant_dongxiu',
         username: 'dongxiu',
+        email: DEFAULT_ADMIN_EMAIL,
         phone: '18168868930',
         merchantName: '东秀总店',
         role: 'admin',
@@ -165,6 +188,13 @@ function loadUsers() {
       },
     ];
     writeJsonAtomic(USERS_FILE, users);
+  } else {
+    // 自动为已有主账号 dongxiu 补齐绑定邮箱（不覆盖其他已有数据）
+    const admin = users.find((u) => u.id === 'merchant_dongxiu' || u.username === 'dongxiu');
+    if (admin && !admin.email) {
+      admin.email = DEFAULT_ADMIN_EMAIL;
+      writeJsonAtomic(USERS_FILE, users);
+    }
   }
   return users;
 }
@@ -228,15 +258,83 @@ function publicUserView(user) {
   return {
     id: user.id,
     username: user.username,
-    phone: user.phone,
+    email: user.email || '',
+    phone: user.phone || '',
     merchantName: user.merchantName || user.username,
     role: user.role || 'merchant',
     stores: Array.isArray(user.stores) ? user.stores : [],
+    emailConfigured: isEmailConfigured(),
     smsConfigured: Boolean(SMS_PROVIDER === 'webhook' && SMS_WEBHOOK_URL),
   };
 }
 
-// ---------------- 短信验证码存储（内存，带冷却/过期/错误锁定）----------------
+// ---------------- 邮箱 / 短信验证码存储（内存，带冷却/过期/错误锁定）----------------
+const emailCodes = new Map(); // key: `${purpose}:${email}` -> { code, expiresAt, sentAt, attempts }
+let mailTransporter = null;
+
+function getMailTransporter() {
+  if (!mailTransporter) {
+    mailTransporter = nodemailer.createTransport({
+      host: SMTP_HOST,
+      port: SMTP_PORT,
+      secure: SMTP_SECURE,
+      auth: {
+        user: SMTP_USER,
+        pass: SMTP_PASS,
+      },
+    });
+  }
+  return mailTransporter;
+}
+
+const EMAIL_PURPOSE_LABELS = {
+  register: '账号注册',
+  'reset-password': '重置 / 修改密码',
+  'change-email': '绑定 / 更换邮箱',
+};
+
+async function dispatchEmailCode(email, code, purpose) {
+  const label = EMAIL_PURPOSE_LABELS[purpose] || '安全验证';
+  if (isEmailConfigured()) {
+    const transporter = getMailTransporter();
+    await transporter.sendMail({
+      from: SMTP_FROM,
+      to: email,
+      subject: `【东秀商品管理】${label}验证码：${code}`,
+      text: `您好，您正在进行【东秀商品管理】${label}操作，本次验证码为：${code}（5分钟内有效）。如非本人操作请忽略此邮件。`,
+      html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; padding: 20px; color: #1f2329;">
+        <h2 style="margin: 0 0 12px; color: #07c160;">东秀商品管理 · ${label}</h2>
+        <p style="margin: 0 0 16px; font-size: 14px;">您本次的 6 位邮箱验证码为（5 分钟内有效）：</p>
+        <div style="display: inline-block; padding: 12px 24px; font-size: 28px; font-weight: 700; letter-spacing: 6px; background: #f2f3f5; border-radius: 8px; color: #111;">${code}</div>
+        <p style="margin: 16px 0 0; font-size: 12px; color: #86909c;">如非本人操作，请忽略此邮件，切勿将验证码泄露给他人。</p>
+      </div>`,
+    });
+    return { devMode: false };
+  }
+  console.log(`[EMAIL-DEV] 邮箱=${email} 用途=${purpose} 验证码=${code} (5分钟有效)`);
+  return { devMode: true, devCode: code };
+}
+
+function verifyEmailCode(email, purpose, inputCode) {
+  const key = `${purpose}:${normalizeEmail(email)}`;
+  const rec = emailCodes.get(key);
+  if (!rec) return { ok: false, message: '请先获取邮箱验证码' };
+  if (Date.now() > rec.expiresAt) {
+    emailCodes.delete(key);
+    return { ok: false, message: '验证码已过期，请重新获取' };
+  }
+  if (rec.attempts >= 5) {
+    emailCodes.delete(key);
+    return { ok: false, message: '验证码错误次数过多，请重新获取' };
+  }
+  if (String(inputCode || '').trim() !== rec.code) {
+    rec.attempts += 1;
+    return { ok: false, message: '验证码错误' };
+  }
+  emailCodes.delete(key);
+  return { ok: true };
+}
+
 const smsCodes = new Map(); // key: `${purpose}:${phone}` -> { code, expiresAt, sentAt, attempts }
 
 async function dispatchSms(phone, code, purpose) {
@@ -381,6 +479,8 @@ app.get('/api/health', (req, res) => {
     code: 0,
     message: '服务正常',
     version: '2.1.0',
+    emailConfigured: isEmailConfigured(),
+    smtpUser: SMTP_USER,
     smsConfigured: Boolean(SMS_PROVIDER === 'webhook' && SMS_WEBHOOK_URL),
     timestamp: new Date().toLocaleString(),
   });
@@ -411,18 +511,62 @@ app.get('/api/app-info', (req, res) => {
 // ================= 认证与账号接口 =================
 app.post('/api/auth/send-code', async (req, res) => {
   try {
+    const emailRaw = String(req.body.email || '').trim();
     const phone = String(req.body.phone || '').trim();
-    const purpose = String(req.body.purpose || 'register').trim(); // 'register' | 'change-phone'
+    const purpose = String(req.body.purpose || 'register').trim();
+
+    // 邮箱验证码（支持注册、重置/修改密码、绑定/更换邮箱）
+    if (emailRaw || !phone) {
+      const email = normalizeEmail(emailRaw);
+      if (!isValidEmail(email)) {
+        return res.status(400).json({ code: 1, message: '请输入正确的邮箱地址' });
+      }
+      if (!['register', 'reset-password', 'change-email'].includes(purpose)) {
+        return res.status(400).json({ code: 1, message: '非法的验证码用途' });
+      }
+      const users = loadUsers();
+      const exists = users.find((u) => u.email && normalizeEmail(u.email) === email);
+      if (purpose === 'register' && exists) {
+        return res.status(400).json({ code: 1, message: '该邮箱已注册，请直接登录' });
+      }
+      if (purpose === 'change-email' && exists) {
+        return res.status(400).json({ code: 1, message: '该邮箱已被其他商家账号绑定' });
+      }
+      if (purpose === 'reset-password' && !exists) {
+        return res.status(400).json({ code: 1, message: '该邮箱尚未注册，请先注册或检查邮箱拼写' });
+      }
+
+      const key = `${purpose}:${email}`;
+      const existing = emailCodes.get(key);
+      const now = Date.now();
+      if (existing && now - existing.sentAt < 60 * 1000) {
+        const wait = Math.ceil((60 * 1000 - (now - existing.sentAt)) / 1000);
+        return res.status(429).json({ code: 1, message: `发送过于频繁，请 ${wait} 秒后再试` });
+      }
+
+      const code = String(Math.floor(100000 + Math.random() * 900000));
+      emailCodes.set(key, { code, sentAt: now, expiresAt: now + 5 * 60 * 1000, attempts: 0 });
+      const dispatch = await dispatchEmailCode(email, code, purpose);
+      return res.json({
+        code: 0,
+        message: dispatch.devMode
+          ? '当前未配置 QQ 邮箱授权码（SMTP_PASS），已生成临时演示验证码（5分钟有效）'
+          : '验证码已发送至您的邮箱，请注意查收（如未收到请检查垃圾箱）',
+        data: dispatch.devMode ? { devMode: true, devCode: dispatch.devCode } : { devMode: false },
+      });
+    }
+
+    // 仅保留已有账号换绑手机号的兼容能力，关闭手机号注册
+    if (purpose === 'register') {
+      return res.status(400).json({ code: 1, message: '当前仅支持邮箱注册，请使用邮箱获取验证码' });
+    }
     if (!isValidPhone(phone)) {
       return res.status(400).json({ code: 1, message: '请输入正确的 11 位中国大陆手机号' });
     }
-    if (!['register', 'change-phone'].includes(purpose)) {
+    if (!['change-phone'].includes(purpose)) {
       return res.status(400).json({ code: 1, message: '非法的验证码用途' });
     }
     const users = loadUsers();
-    if (purpose === 'register' && users.some((u) => u.phone === phone)) {
-      return res.status(400).json({ code: 1, message: '该手机号已注册，请直接登录' });
-    }
     if (purpose === 'change-phone' && users.some((u) => u.phone === phone)) {
       return res.status(400).json({ code: 1, message: '该手机号已被其他商家账号绑定' });
     }
@@ -452,23 +596,24 @@ app.post('/api/auth/send-code', async (req, res) => {
 
 app.post('/api/auth/register', (req, res) => {
   try {
-    const phone = String(req.body.phone || '').trim();
+    const email = normalizeEmail(req.body.email);
     const code = String(req.body.code || '').trim();
     const password = String(req.body.password || '');
-    const merchantName = String(req.body.merchantName || '').trim() || `商家${phone.slice(-4)}`;
+    const prefix = (email.split('@')[0] || '商家').slice(0, 12);
+    const merchantName = String(req.body.merchantName || '').trim() || `${prefix}的店铺`;
     const usernameInput = String(req.body.username || '').trim();
 
-    if (!isValidPhone(phone)) return res.status(400).json({ code: 1, message: '请输入正确的 11 位手机号' });
+    if (!isValidEmail(email)) return res.status(400).json({ code: 1, message: '请输入正确的邮箱地址' });
     if (password.length < 6) return res.status(400).json({ code: 1, message: '密码至少需要 6 位' });
 
-    const smsCheck = verifySmsCode(phone, 'register', code);
-    if (!smsCheck.ok) return res.status(400).json({ code: 1, message: smsCheck.message });
+    const codeCheck = verifyEmailCode(email, 'register', code);
+    if (!codeCheck.ok) return res.status(400).json({ code: 1, message: codeCheck.message });
 
     const users = loadUsers();
-    if (users.some((u) => u.phone === phone)) {
-      return res.status(400).json({ code: 1, message: '该手机号已注册' });
+    if (users.some((u) => u.email && normalizeEmail(u.email) === email)) {
+      return res.status(400).json({ code: 1, message: '该邮箱已注册，请直接登录' });
     }
-    const username = usernameInput || phone;
+    const username = usernameInput || email;
     if (users.some((u) => u.username.toLowerCase() === username.toLowerCase())) {
       return res.status(400).json({ code: 1, message: '该用户名已被占用' });
     }
@@ -479,7 +624,8 @@ app.post('/api/auth/register', (req, res) => {
     const newUser = {
       id: userId,
       username,
-      phone,
+      email,
+      phone: '',
       merchantName,
       role: 'merchant',
       passwordHash: hashPassword(password),
@@ -516,11 +662,15 @@ app.post('/api/auth/login', (req, res) => {
     const account = String(req.body.account || '').trim();
     const password = String(req.body.password || '');
     if (!account || !password) {
-      return res.status(400).json({ code: 1, message: '请输入账号（手机号或用户名）和密码' });
+      return res.status(400).json({ code: 1, message: '请输入账号（邮箱、手机号或用户名）和密码' });
     }
+    const acctLower = account.toLowerCase();
     const users = loadUsers();
     const user = users.find(
-      (u) => u.phone === account || u.username.toLowerCase() === account.toLowerCase()
+      (u) =>
+        (u.email && normalizeEmail(u.email) === acctLower) ||
+        (u.phone && u.phone === account) ||
+        (u.username && u.username.toLowerCase() === acctLower)
     );
     if (!user || !verifyPassword(password, user.passwordHash)) {
       return res.status(401).json({ code: 1, message: '账号或密码错误' });
@@ -534,6 +684,33 @@ app.post('/api/auth/login', (req, res) => {
     });
   } catch (err) {
     res.status(500).json({ code: 1, message: '登录失败：' + err.message });
+  }
+});
+
+app.post('/api/auth/reset-password', (req, res) => {
+  try {
+    const email = normalizeEmail(req.body.email);
+    const code = String(req.body.code || '').trim();
+    const newPassword = String(req.body.newPassword || '');
+    if (!isValidEmail(email)) {
+      return res.status(400).json({ code: 1, message: '请输入正确的邮箱地址' });
+    }
+    if (newPassword.length < 6) {
+      return res.status(400).json({ code: 1, message: '新密码至少需要 6 位' });
+    }
+    const users = loadUsers();
+    const idx = users.findIndex((u) => u.email && normalizeEmail(u.email) === email);
+    if (idx === -1) {
+      return res.status(400).json({ code: 1, message: '该邮箱尚未注册' });
+    }
+    const codeCheck = verifyEmailCode(email, 'reset-password', code);
+    if (!codeCheck.ok) return res.status(400).json({ code: 1, message: codeCheck.message });
+
+    users[idx].passwordHash = hashPassword(newPassword);
+    saveUsers(users);
+    res.json({ code: 0, message: '密码已重置，请使用新密码登录' });
+  } catch (err) {
+    res.status(500).json({ code: 1, message: '重置密码失败：' + err.message });
   }
 });
 
@@ -557,18 +734,52 @@ app.get('/api/auth/me', (req, res) => {
 
 app.post('/api/auth/change-password', requireAuth, (req, res) => {
   const oldPassword = String(req.body.oldPassword || '');
+  const code = String(req.body.code || '').trim();
   const newPassword = String(req.body.newPassword || '');
   if (newPassword.length < 6) {
     return res.status(400).json({ code: 1, message: '新密码至少需要 6 位' });
   }
   const users = loadUsers();
   const idx = users.findIndex((u) => u.id === req.user.id);
-  if (idx === -1 || !verifyPassword(oldPassword, users[idx].passwordHash)) {
+  if (idx === -1) {
+    return res.status(404).json({ code: 1, message: '账号不存在' });
+  }
+  if (code) {
+    const userEmail = normalizeEmail(users[idx].email);
+    if (!isValidEmail(userEmail)) {
+      return res.status(400).json({ code: 1, message: '当前账号尚未绑定邮箱，请先绑定邮箱或使用原密码修改' });
+    }
+    const codeCheck = verifyEmailCode(userEmail, 'reset-password', code);
+    if (!codeCheck.ok) return res.status(400).json({ code: 1, message: codeCheck.message });
+  } else if (!verifyPassword(oldPassword, users[idx].passwordHash)) {
     return res.status(400).json({ code: 1, message: '原密码不正确' });
   }
   users[idx].passwordHash = hashPassword(newPassword);
   saveUsers(users);
   res.json({ code: 0, message: '密码修改成功' });
+});
+
+app.post('/api/auth/change-email', requireAuth, (req, res) => {
+  const password = String(req.body.password || '');
+  const newEmail = normalizeEmail(req.body.newEmail);
+  const code = String(req.body.code || '').trim();
+  if (!isValidEmail(newEmail)) {
+    return res.status(400).json({ code: 1, message: '请输入正确的新邮箱地址' });
+  }
+  const users = loadUsers();
+  const idx = users.findIndex((u) => u.id === req.user.id);
+  if (idx === -1 || !verifyPassword(password, users[idx].passwordHash)) {
+    return res.status(400).json({ code: 1, message: '当前账号密码不正确' });
+  }
+  if (users.some((u) => u.email && normalizeEmail(u.email) === newEmail && u.id !== req.user.id)) {
+    return res.status(400).json({ code: 1, message: '该邮箱已被其他商家占用' });
+  }
+  const codeCheck = verifyEmailCode(newEmail, 'change-email', code);
+  if (!codeCheck.ok) return res.status(400).json({ code: 1, message: codeCheck.message });
+
+  users[idx].email = newEmail;
+  saveUsers(users);
+  res.json({ code: 0, message: '邮箱已成功绑定 / 更换', data: { user: publicUserView(users[idx]) } });
 });
 
 app.post('/api/auth/change-phone', requireAuth, (req, res) => {
