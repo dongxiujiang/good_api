@@ -224,7 +224,7 @@ public class OnnxVisionEngine {
             float[][][] out = (float[][][]) result.get(0).getValue(); // [1, 5, 8400]
             float[][] rows = out[0];
             int numAnchors = rows[0].length;
-            float minSide = Math.max(24f, Math.min(origW, origH) * 0.035f);
+            float minSide = Math.max(18f, Math.min(origW, origH) * 0.022f);
 
             for (int i = 0; i < numAnchors; i++) {
                 float conf = rows[4][i];
@@ -319,20 +319,25 @@ public class OnnxVisionEngine {
 
             Bitmap crop = Bitmap.createBitmap(src, x1, y1, cw, ch);
             try {
-                RecResult rec = recognizeLineBitmap(crop);
-                // 若是竖排中文包装字（高宽比 > 1.55），额外尝试逆时针旋转 90° 取置信度更高者
-                if (ch > cw * 1.55f) {
+                RecResult rec;
+                // 瓶装饮料/烟盒常见的竖排中文（高宽比 > 1.35）：优先逆时针旋转 90° 识别完整竖排字
+                if (ch > cw * 1.35f) {
                     Bitmap rotated = rotateBitmap(crop, -90f);
                     try {
-                        RecResult rotRec = recognizeLineBitmap(rotated);
-                        if (!rotRec.text.isEmpty() && (rec.text.isEmpty() || rotRec.score > rec.score + 0.03f)) {
-                            rec = rotRec;
-                        }
+                        rec = recognizeLineBitmap(rotated);
                     } finally {
                         if (!rotated.isRecycled()) rotated.recycle();
                     }
+                    if (rec.text.isEmpty() || rec.score < 0.55f) {
+                        RecResult upRec = recognizeLineBitmap(crop);
+                        if (!upRec.text.isEmpty() && (upRec.text.length() > rec.text.length() || upRec.score > rec.score + 0.08f)) {
+                            rec = upRec;
+                        }
+                    }
+                } else {
+                    rec = recognizeLineBitmap(crop);
                 }
-                if (!rec.text.isEmpty() && rec.score >= 0.45f) {
+                if (!rec.text.isEmpty() && rec.score >= 0.42f) {
                     lines.add(new OcrLine(rec.text, rec.score, x1, y1, cw, ch));
                 }
             } finally {
@@ -347,11 +352,14 @@ public class OnnxVisionEngine {
         int origH = src.getHeight();
         float ratio = 1.0f;
         int maxSide = Math.max(origW, origH);
-        if (maxSide > DET_MAX_SIDE) {
+        // 货架单瓶裁剪图往往较小，放大到至少 320px 再进 DBNet，避免小图被压成 32px 丢字
+        if (maxSide < 320) {
+            ratio = 320f / Math.max(1, maxSide);
+        } else if (maxSide > DET_MAX_SIDE) {
             ratio = (float) DET_MAX_SIDE / maxSide;
         }
-        int targetW = Math.max(32, Math.round((origW * ratio) / 32f) * 32);
-        int targetH = Math.max(32, Math.round((origH * ratio) / 32f) * 32);
+        int targetW = Math.max(64, Math.round((origW * ratio) / 32f) * 32);
+        int targetH = Math.max(64, Math.round((origH * ratio) / 32f) * 32);
 
         Bitmap resized = Bitmap.createScaledBitmap(src, targetW, targetH, true);
         int[] pixels = new int[targetW * targetH];

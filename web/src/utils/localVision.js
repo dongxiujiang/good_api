@@ -68,10 +68,11 @@ const CATEGORY_KEYWORDS = [
     aliases: ['饮品', '水饮', '茶饮'],
     keywords: [
       '农夫山泉', '怡宝', '百岁山', '哇哈哈', '娃哈哈', '康师傅', '统一', '可口可乐', '百事可乐',
-      '雪碧', '芬达', '美年达', '七喜', '王老吉', '加多宝', '红牛', '东鹏特饮', '乐虎', '战马',
-      '脉动', '尖叫', '元气森林', '东方树叶', '茶π', '冰红茶', '绿茶', '茉莉蜜茶', '阿萨姆',
+      '雪碧', '芬达', '美年达', '七喜', '王老吉', '加多宝', '红牛', '东鹏特饮', '补水啦', '东鹏补水啦',
+      '乐虎', '战马', '脉动', '尖叫', '元气森林', '东方树叶', '茶π', '水溶C100', '冰红茶', '绿茶',
+      '茉莉蜜茶', '阿萨姆', '维他奶', '维他柠檬茶', '杨枝甘露', '生椰牛乳', '椰子水', 'AD钙奶', '天府可乐',
       '椰树', '露露', '六个核桃', '旺仔牛奶', '伊利', '蒙牛', '特仑苏', '安慕希', '纯甄',
-      '营养快线', '爽歪歪', '养乐多', '美汁源', '果粒橙', '冰糖雪梨', '酸梅汤', '苏打水',
+      '营养快线', '爽歪歪', '养乐多', '美汁源', '果粒橙', '冰糖雪梨', '酸梅汤', '苏打水', '蜂蜜柚子',
       '矿泉水', '天然水', '纯净水', '果汁', '汽水', '咖啡', '雀巢', '星巴克', '瑞幸', '奶茶',
       '能量饮料', '功能饮料', '植物蛋白', '酸奶', '纯牛奶',
     ],
@@ -471,12 +472,12 @@ function findPossibleDuplicate(name, barcode, storeGoodsList = []) {
  */
 export async function recognizeAllGoodsLocally(
   blobOrUrl,
-  { storeCategories = [], storeGoodsList = [], maxItems = 20, confThreshold = 0.3 } = {}
+  { storeCategories = [], storeGoodsList = [], maxItems = 45, confThreshold = 0.25 } = {}
 ) {
   if (!Capacitor.isNativePlatform()) {
     throw new Error('端侧多商品识图仅在安卓客户端可用');
   }
-  const base64 = await blobOrUrlToBase64(blobOrUrl, 1600);
+  const base64 = await blobOrUrlToBase64(blobOrUrl, 2400);
   const raw = await LocalVision.detectAndRecognizeAll({
     base64,
     maxItems,
@@ -484,6 +485,7 @@ export async function recognizeAllGoodsLocally(
   });
 
   const rawItems = Array.isArray(raw?.items) ? raw.items : [];
+  const seenNamesInPhoto = new Map();
   const items = rawItems.map((it, idx) => {
     const lines = Array.isArray(it?.lines) ? it.lines : [];
     const fullText = String(it?.fullText || '');
@@ -500,10 +502,19 @@ export async function recognizeAllGoodsLocally(
       storeCategories,
       storeGoodsList,
     });
-    const duplicate = findPossibleDuplicate(name, barcode, storeGoodsList);
+    let duplicate = findPossibleDuplicate(name, barcode, storeGoodsList);
+    const normName = cleanTextToken(name).toLowerCase().replace(/\s+/g, '');
+    const itemIndex = it?.index || idx + 1;
+    if (!duplicate && normName && normName.length >= 2) {
+      if (seenNamesInPhoto.has(normName)) {
+        duplicate = { reason: '同图重复', goods: { name: `#${seenNamesInPhoto.get(normName)}` } };
+      } else {
+        seenNamesInPhoto.set(normName, itemIndex);
+      }
+    }
 
     return {
-      index: it?.index || idx + 1,
+      index: itemIndex,
       confidence: Number(it?.confidence || 0),
       box: it?.box || { x: 0, y: 0, w: 1, h: 1 },
       cropBase64: it?.cropBase64 || '',
@@ -516,7 +527,7 @@ export async function recognizeAllGoodsLocally(
       attrs,
       price: '',
       purchasePrice: '',
-      selected: !duplicate,
+      selected: !duplicate && Boolean(name),
       duplicate,
       rawLineCount: lines.length,
     };

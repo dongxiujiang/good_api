@@ -182,8 +182,8 @@ public class LocalVisionPlugin extends Plugin {
             call.reject("缺少图片数据");
             return;
         }
-        final float confThresh = call.getFloat("confThreshold", 0.30f);
-        final int maxItems = Math.max(1, Math.min(30, call.getInt("maxItems", 20)));
+        final float confThresh = call.getFloat("confThreshold", 0.25f);
+        final int maxItems = Math.max(1, Math.min(60, call.getInt("maxItems", 45)));
 
         executor.execute(() -> {
             Bitmap bitmap = null;

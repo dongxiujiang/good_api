@@ -341,7 +341,7 @@ async function processImageBlob(fileOrBlob) {
     const res = await recognizeAllGoodsLocally(fileOrBlob, {
       storeCategories: store.categories,
       storeGoodsList: store.goodsList,
-      maxItems: 20,
+      maxItems: 45,
       confThreshold: 0.25,
     });
     photoPreview.value = res.imageDataUrl || photoPreview.value;
