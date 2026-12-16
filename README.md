@@ -25,7 +25,8 @@ good_api/
 ├── web/                       # Vue 3 + Vite 前端源码 & Capacitor Android 工程
 │   ├── src/                   # 页面与组件（GoodsView / AddEditView / SettlementView / BackupView）
 │   └── android/               # 原生 Android 工程（包名 fun.dongxiu.store）
-└── .github/workflows/         # build.yml（Docker 镜像） & build-apk.yml（Android APK）
+├── bundled-apk/               # CI 构建阶段暂存最新 APK（打入镜像 /app/bundled/，不提交 .apk）
+└── .github/workflows/         # build.yml（自动检测变更 + 联动打包 APK 与 Docker 镜像） & build-apk.yml
 ```
 
 ## 本地开发与构建
@@ -51,4 +52,41 @@ cd android
 ## 线上部署与更新
 
 - 容器数据卷固定挂载 `/home/admin/goods-api/data:/app/data`，更新镜像或重启容器**不会影响任何旧备份数据与图片**。
-- 将 `DongxiuStore.apk` 放入宿主机 `/home/admin/goods-api/data/downloads/DongxiuStore.apk` 后，网页端「云备份」页会自动显示新版安卓 APK 下载按钮。
+- 拉取并重启最新镜像即可自动同步官网下载页的 APK（无需手动拷贝 APK）：
+  ```bash
+  docker compose pull && docker compose up -d
+  ```
+- 容器启动时，`server.js` 会自动比对镜像内置 `/app/bundled/DongxiuStore.apk` 与挂载卷 `/app/data/downloads/DongxiuStore.apk` 的 SHA-256，有更新时自动原子覆盖（同步更新 `apk-meta.json`，绝不触碰 `backups/` 与 `merchants/`）。
+
+## 自动 CI 打包与 APK 更新
+
+### 1. 触发与更新流程
+
+- **修改前端 / 安卓代码（`web/**`）或工作流文件并 `git push origin main`**：
+  1. `.github/workflows/build.yml` 自动检测到变更并调用 `build-apk.yml` 编译新版 `DongxiuStore.apk` 与 `apk-meta.json`。
+  2. 自动创建或覆盖更新 GitHub Release 的固定 `latest` 标签（同时支持推送 `v*` 标签或手动 `workflow_dispatch` 发版）：
+     - 最新 APK 永久直链：`https://github.com/dongxiujiang/good_api/releases/download/latest/DongxiuStore.apk`
+     - Release 页面：`https://github.com/dongxiujiang/good_api/releases/tag/latest`
+  3. 自动将新版 APK 打入 Docker 镜像 `ghcr.io/dongxiujiang/good-api:latest` 的 `/app/bundled/` 目录。
+- **仅修改后端 / 文档（未改动 `web/**`）并推送 `main`**：
+  - 自动跳过 Gradle 打包，直接复用 GitHub Release `latest` 中的 `DongxiuStore.apk` 打入最新 Docker 镜像。
+- **注意事项**：修改 `web/public/` 静态资源（如 `logo.png`）需保留在 Git 跟踪中；`.gitignore` 使用 `/public/` 仅忽略根目录构建产物。
+
+### 2. 升级为正式签名 Release APK（可选）
+
+未配置签名密钥时，CI 默认使用 `assembleDebug` 零配置打包（注意：每次 CI Runner 生成的 debug 签名不同，手机端若已安装旧版需先卸载再安装）。
+
+如需启用正式签名（支持手机端直接覆盖升级），在 GitHub 仓库 `Settings -> Secrets and variables -> Actions` 中添加以下 4 个 Secrets，无需修改任何代码，下次 CI 会自动切换为 `assembleRelease`：
+
+| Secret 名称 | 说明 |
+| --- | --- |
+| `ANDROID_KEYSTORE_BASE64` | `.jks` / `.keystore` 证书文件的 Base64 编码内容 |
+| `ANDROID_KEYSTORE_PASSWORD` | Keystore 密码 |
+| `ANDROID_KEY_ALIAS` | Key 别名 |
+| `ANDROID_KEY_PASSWORD` | Key 密码 |
+
+生成 Base64 示例（PowerShell）：
+
+```powershell
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("release.keystore")) | Set-Clipboard
+```
