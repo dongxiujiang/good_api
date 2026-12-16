@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">东秀商品管理</string>
+    <string name="title_activity_main">东秀商品管理</string>
+    <string name="package_name">fun.dongxiu.store</string>
+    <string name="custom_url_scheme">fun.dongxiu.store</string>
+</resources>

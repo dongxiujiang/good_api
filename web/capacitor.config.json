@@ -1,0 +1,13 @@
+{
+  "appId": "fun.dongxiu.store",
+  "appName": "东秀商品管理",
+  "webDir": "dist",
+  "bundledWebRuntime": false,
+  "android": {
+    "allowMixedContent": true,
+    "backgroundColor": "#f5f6f8"
+  },
+  "server": {
+    "androidScheme": "https"
+  }
+}
