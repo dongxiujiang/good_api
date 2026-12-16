@@ -1,5 +1,5 @@
 <template>
-  <div v-if="open" class="modal-mask batch-vision-mask" @click.self="closeModal">
+  <div v-if="open" class="modal-backdrop batch-vision-mask" @click.self="closeModal">
     <div class="batch-vision-sheet">
       <div class="batch-vision-header">
         <div class="batch-vision-title">
@@ -198,6 +198,8 @@
 
 <script setup>
 import { ref, computed, watch } from 'vue';
+import { Capacitor } from '@capacitor/core';
+import { Camera as CapCamera, CameraResultType, CameraSource } from '@capacitor/camera';
 import { Camera, Image as ImageIcon, Sparkles, X } from 'lucide-vue-next';
 import { store, upsertGoods, saveCategoriesList, showToast } from '../utils/store.js';
 import {
@@ -249,10 +251,28 @@ function closeModal() {
   emit('close');
 }
 
-function pickPhoto(source) {
+async function pickPhoto(source) {
   if (!isLocalVisionSupported()) {
     showToast('端侧多商品离线识图仅在安卓 App 内可用', 'info');
     return;
+  }
+  if (Capacitor.isNativePlatform()) {
+    try {
+      const photo = await CapCamera.getPhoto({
+        quality: 88,
+        allowEditing: false,
+        resultType: CameraResultType.Uri,
+        source: source === 'camera' ? CameraSource.Camera : CameraSource.Photos,
+      });
+      if (photo.webPath) {
+        const resp = await fetch(photo.webPath);
+        const blob = await resp.blob();
+        await processImageBlob(blob);
+      }
+      return;
+    } catch (err) {
+      if (String(err?.message || '').toLowerCase().includes('cancel')) return;
+    }
   }
   if (source === 'camera') cameraInput.value?.click();
   else galleryInput.value?.click();
@@ -262,12 +282,15 @@ async function onFilePicked(e) {
   const file = e.target.files?.[0];
   e.target.value = '';
   if (!file) return;
+  await processImageBlob(file);
+}
 
+async function processImageBlob(fileOrBlob) {
   recognizing.value = true;
   items.value = [];
   fallbackWholeImage.value = false;
   try {
-    const res = await recognizeAllGoodsLocally(file, {
+    const res = await recognizeAllGoodsLocally(fileOrBlob, {
       storeCategories: store.categories,
       storeGoodsList: store.goodsList,
       maxItems: 20,

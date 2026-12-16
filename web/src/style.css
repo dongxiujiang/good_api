@@ -1866,9 +1866,14 @@ mark {
 
 /* 一拍多识 · 批量上架弹窗 */
 .batch-vision-mask {
-  z-index: 1200;
+  position: fixed;
+  inset: 0;
+  z-index: 2500;
   padding: 0;
+  background: rgba(15, 23, 42, 0.56);
+  display: flex;
   align-items: flex-end;
+  justify-content: center;
 }
 
 .batch-vision-sheet {
