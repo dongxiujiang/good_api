@@ -32,7 +32,10 @@ export async function checkOtaUpdate({ manual = false } = {}) {
     const base = String(store.apiBase || 'https://dongxiu.fun').replace(/\/+$/, '');
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8000);
-    const resp = await fetch(`${base}/api/app-ota/latest`, { signal: controller.signal });
+    const resp = await fetch(`${base}/api/app-ota/latest?_t=${Date.now()}`, {
+      cache: 'no-store',
+      signal: controller.signal,
+    });
     clearTimeout(timer);
 
     const json = await resp.json().catch(() => null);
@@ -64,10 +67,16 @@ export async function checkOtaUpdate({ manual = false } = {}) {
 
     if (manual) showToast(`发现新版本 v${remote.version}，正在下载...`, 'info');
 
+    if (!remote.sha256) {
+      if (manual) showToast('更新包缺少校验信息，请稍后重试', 'error');
+      return;
+    }
+
     const bundleUrl = remote.url.startsWith('http') ? remote.url : `${base}${remote.url}`;
     const bundle = await CapacitorUpdater.download({
       url: bundleUrl,
       version: remote.version,
+      checksum: String(remote.sha256).toLowerCase(),
     });
 
     if (remote.sha256) {
@@ -91,10 +100,10 @@ export async function checkOtaUpdate({ manual = false } = {}) {
         cancelButtonText: '稍后',
         confirmButtonColor: '#059669',
       });
-      await CapacitorUpdater.set(bundle);
+      await CapacitorUpdater.set({ id: bundle.id });
     } catch {
       // 用户选择“稍后”：设为下次冷启动自动生效，不打断当前收银/查价操作
-      await CapacitorUpdater.next(bundle);
+      await CapacitorUpdater.next({ id: bundle.id });
       showToast('已就绪，将在下次打开应用时自动更新', 'success');
     }
   } catch (err) {

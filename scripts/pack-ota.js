@@ -32,7 +32,7 @@ const meta = {
   sha256,
   size: buf.length,
   builtAt: new Date().toISOString(),
-  notes: '优化网页与安卓界面图标、原生列表与热更新支持',
+  notes: process.env.OTA_NOTES || '修复安卓热更新校验并同步店铺分享商品目录功能',
 };
 
 fs.writeFileSync(path.join(outDir, 'ota-meta.json'), JSON.stringify(meta, null, 2), 'utf-8');
