@@ -123,6 +123,20 @@ export const api = {
       body: JSON.stringify({ storeId }),
     });
   },
+  shareStore(base, token, { storeId, enabled }) {
+    return requestJson(base, '/api/stores/share', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ storeId, enabled }),
+    });
+  },
+  getPublicStore(base, shareCode) {
+    return requestJson(base, `/api/public/store/${encodeURIComponent(shareCode)}`);
+  },
+  publicImageUrl(base, shareCode, filename) {
+    const b = String(base || '').replace(/\/+$/, '');
+    return `${b}/api/public/store/${encodeURIComponent(shareCode)}/image/${encodeURIComponent(filename)}`;
+  },
 
   // 商品备份与流水（均带 token + storeId）
   listBackups(base, ctx) {

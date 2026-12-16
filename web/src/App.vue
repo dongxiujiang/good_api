@@ -1,6 +1,7 @@
 <template>
   <van-config-provider :theme-vars="vantThemeVars">
-    <div :class="['app-shell', store.isNative && 'is-native']">
+    <PublicShopView v-if="publicShareCode" :share-code="publicShareCode" />
+    <div v-else :class="['app-shell', store.isNative && 'is-native']">
       <!-- 初始化加载中 -->
       <div v-if="!store.ready" class="init-screen">
         <img src="/logo.svg" alt="" class="brand-logo" style="width: 56px; height: 56px" />
@@ -61,6 +62,10 @@
               <button class="btn-sm desktop-only" title="开设新分店或管理门店" @click="showStoreModal = true">
                 <Store :size="14" />
                 <span>门店</span>
+              </button>
+              <button class="btn-sm desktop-only" title="分享当前店铺给顾客查看" @click="showShareModal = true">
+                <Share2 :size="14" />
+                <span>分享</span>
               </button>
 
               <!-- 手机端紧凑门店切换按钮 -->
@@ -131,6 +136,7 @@
         />
 
         <StoreModal :open="showStoreModal" @close="showStoreModal = false" />
+        <ShareStoreModal :open="showShareModal" @close="showShareModal = false" />
         <AccountModal :open="showAccountModal" @close="showAccountModal = false" />
         <ImagePreview />
       </template>
@@ -147,9 +153,10 @@
 import { ref, computed, onMounted } from 'vue';
 import { Capacitor } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
-import { Package, PlusCircle, ShoppingCart, Cloud, Store, User, ChevronDown } from 'lucide-vue-next';
+import { Package, PlusCircle, ShoppingCart, Cloud, Store, User, ChevronDown, Share2 } from 'lucide-vue-next';
 import { store, initStore, openAddPage, getCurrentStore, switchStore } from './utils/store.js';
 import { initOta } from './utils/ota.js';
+import PublicShopView from './views/PublicShopView.vue';
 import LandingView from './views/LandingView.vue';
 import GoodsView from './views/GoodsView.vue';
 import AddEditView from './views/AddEditView.vue';
@@ -157,11 +164,28 @@ import SettlementView from './views/SettlementView.vue';
 import BackupView from './views/BackupView.vue';
 import ImagePreview from './components/ImagePreview.vue';
 import StoreModal from './components/StoreModal.vue';
+import ShareStoreModal from './components/ShareStoreModal.vue';
 import AccountModal from './components/AccountModal.vue';
 
 const showStoreModal = ref(false);
+const showShareModal = ref(false);
 const showAccountModal = ref(false);
 const showStoreSheet = ref(false);
+
+function parsePublicShareCode() {
+  if (typeof window === 'undefined') return '';
+  const m = window.location.hash.match(/^#\/shop\/([a-zA-Z0-9_-]{4,32})/);
+  if (m) return m[1];
+  const sp = new URLSearchParams(window.location.search).get('shop') || '';
+  return /^[a-zA-Z0-9_-]{4,32}$/.test(sp) ? sp : '';
+}
+
+const publicShareCode = ref(parsePublicShareCode());
+if (typeof window !== 'undefined') {
+  window.addEventListener('hashchange', () => {
+    publicShareCode.value = parsePublicShareCode();
+  });
+}
 
 const vantThemeVars = {
   primaryColor: '#059669',
@@ -180,6 +204,7 @@ const storeSheetActions = computed(() => {
     color: s.id === store.currentStoreId ? '#059669' : '#111827',
     storeId: s.id,
   }));
+  list.push({ name: '分享当前店铺（顾客查看商品）', color: '#059669', action: 'share' });
   list.push({ name: '开设新分店 / 管理门店', color: '#2563eb', action: 'manage' });
   return list;
 });
@@ -189,6 +214,10 @@ async function onStoreSelect(id) {
 }
 
 async function onStoreSheetSelect(item) {
+  if (item.action === 'share') {
+    showShareModal.value = true;
+    return;
+  }
   if (item.action === 'manage') {
     showStoreModal.value = true;
     return;
@@ -199,12 +228,16 @@ async function onStoreSheetSelect(item) {
 }
 
 onMounted(() => {
-  initStore();
-  initOta();
+  if (!publicShareCode.value) {
+    initStore();
+    initOta();
+  }
   if (Capacitor.isNativePlatform()) {
     CapApp.addListener('backButton', ({ canGoBack }) => {
       if (store.previewImageUrl) {
         store.previewImageUrl = '';
+      } else if (showShareModal.value) {
+        showShareModal.value = false;
       } else if (showStoreSheet.value) {
         showStoreSheet.value = false;
       } else if (showStoreModal.value) {

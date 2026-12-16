@@ -927,6 +927,153 @@ app.post('/api/stores/delete', requireAuth, (req, res) => {
   res.json({ code: 0, message: `已删除门店「${target.name}」`, data: { stores: users[idx].stores } });
 });
 
+function generateUniqueShareCode(users) {
+  const used = new Set();
+  for (const u of users) {
+    for (const s of u.stores || []) {
+      if (s.shareCode) used.add(s.shareCode);
+    }
+  }
+  for (let i = 0; i < 20; i += 1) {
+    const code = 'dx' + crypto.randomBytes(4).toString('hex');
+    if (!used.has(code)) return code;
+  }
+  return 'dx' + Date.now().toString(36);
+}
+
+function getStoreStorage(user, targetStore) {
+  if (targetStore.legacy) {
+    return { backupsDir: LEGACY_BACKUPS_DIR, metaFile: LEGACY_META_FILE };
+  }
+  const base = path.join(MERCHANTS_DIR, user.id, 'stores', targetStore.id);
+  return { backupsDir: path.join(base, 'backups'), metaFile: path.join(base, 'meta.json') };
+}
+
+function findPublicSharedStore(shareCode) {
+  const code = String(shareCode || '').trim();
+  if (!/^[a-zA-Z0-9_-]{4,32}$/.test(code)) return null;
+  const users = loadUsers();
+  for (const u of users) {
+    for (const s of u.stores || []) {
+      if (s.shareCode === code && s.shareEnabled === true) {
+        const { backupsDir, metaFile } = getStoreStorage(u, s);
+        return { user: u, store: s, backupsDir, metaFile };
+      }
+    }
+  }
+  return null;
+}
+
+function resolvePublicActiveBackup(backupsDir, metaFile) {
+  if (!fs.existsSync(backupsDir)) return '';
+  const meta = readJsonSafe(metaFile, {});
+  if (meta.activeBackup) {
+    const p = resolveBackupDirIn(backupsDir, meta.activeBackup);
+    if (p && fs.existsSync(path.join(p.full, 'backup.json'))) return p.safe;
+  }
+  const dirs = fs
+    .readdirSync(backupsDir, { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => {
+      const jsonPath = path.join(backupsDir, d.name, 'backup.json');
+      if (!fs.existsSync(jsonPath)) return null;
+      const stat = fs.statSync(jsonPath);
+      const data = readJsonSafe(jsonPath, {});
+      return { name: d.name, updatedAt: data.updatedAt || stat.mtimeMs };
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+  return dirs[0]?.name || '';
+}
+
+app.post('/api/stores/share', requireAuth, (req, res) => {
+  const storeId = String(req.body.storeId || '').trim();
+  const enabled = req.body.enabled !== false;
+  const users = loadUsers();
+  const idx = users.findIndex((u) => u.id === req.user.id);
+  const stores = users[idx]?.stores || [];
+  const sIdx = stores.findIndex((s) => s.id === storeId);
+  if (sIdx === -1) return res.status(404).json({ code: 1, message: '门店不存在' });
+
+  if (!stores[sIdx].shareCode) {
+    stores[sIdx].shareCode = generateUniqueShareCode(users);
+  }
+  stores[sIdx].shareEnabled = Boolean(enabled);
+  saveUsers(users);
+  res.json({
+    code: 0,
+    message: enabled ? '已开启店铺公开分享' : '已关闭店铺公开分享',
+    data: {
+      storeId,
+      shareCode: stores[sIdx].shareCode,
+      shareEnabled: stores[sIdx].shareEnabled,
+      stores: users[idx].stores,
+    },
+  });
+});
+
+// ================= 公开分享店铺只读接口（严格隐藏进价、利润、毛利率）=================
+app.get('/api/public/store/:shareCode', (req, res) => {
+  try {
+    const found = findPublicSharedStore(req.params.shareCode);
+    if (!found) {
+      return res.status(404).json({ code: 1, message: '店铺分享不存在或已关闭' });
+    }
+    const { user, store: targetStore, backupsDir, metaFile } = found;
+    const activeBackup = resolvePublicActiveBackup(backupsDir, metaFile);
+    let goodsList = [];
+    let categories = [];
+    let updatedAt = '';
+
+    if (activeBackup) {
+      const jsonPath = path.join(backupsDir, activeBackup, 'backup.json');
+      const data = readJsonSafe(jsonPath, {});
+      categories = Array.isArray(data.categories) ? data.categories : [];
+      updatedAt = data.serverReceivedTime || '';
+      goodsList = (Array.isArray(data.goodsList) ? data.goodsList : []).map((g) => {
+        const img = sanitizeName(g.image || g.imageFileName || '');
+        return {
+          id: String(g.id || ''),
+          name: String(g.name || '未命名'),
+          code: String(g.code || ''),
+          category: String(g.category || ''),
+          price: g.price ?? '',
+          stock: g.stock ?? '',
+          customAttrs: Array.isArray(g.customAttrs) ? g.customAttrs : [],
+          image: img,
+        };
+      });
+    }
+
+    res.json({
+      code: 0,
+      data: {
+        merchantName: user.merchantName || '东秀门店',
+        storeName: targetStore.name || '默认门店',
+        shareCode: targetStore.shareCode,
+        categories,
+        goodsList,
+        updatedAt,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ code: 1, message: '读取公开店铺失败：' + err.message });
+  }
+});
+
+app.get('/api/public/store/:shareCode/image/:filename', (req, res) => {
+  const found = findPublicSharedStore(req.params.shareCode);
+  if (!found) return res.status(404).send('Not found');
+  const safeFile = sanitizeName(req.params.filename);
+  if (!safeFile) return res.status(400).send('Invalid filename');
+  const activeBackup = resolvePublicActiveBackup(found.backupsDir, found.metaFile);
+  if (!activeBackup) return res.status(404).send('Not found');
+  const imgPath = path.join(found.backupsDir, activeBackup, 'images', safeFile);
+  if (!fs.existsSync(imgPath)) return res.status(404).send('Not found');
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.sendFile(imgPath);
+});
+
 // ================= 商品备份与图片接口（全部按当前登录商家 + 门店隔离）=================
 app.post('/api/upload', requireAuth, (req, res) => {
   try {

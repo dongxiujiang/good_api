@@ -35,6 +35,7 @@
             </div>
             <div class="cat-actions">
               <button v-if="s.id !== store.currentStoreId" class="btn-sm btn-primary" @click="onSwitch(s.id)">切换</button>
+              <button class="btn-sm" @click="shareTargetId = s.id">分享</button>
               <button class="btn-sm" @click="onRename(s)">改名</button>
               <button
                 v-if="!s.legacy && (store.user?.stores?.length || 0) > 1"
@@ -48,11 +49,13 @@
         </div>
       </div>
     </div>
+    <ShareStoreModal :open="Boolean(shareTargetId)" :store-id="shareTargetId" @close="shareTargetId = ''" />
   </div>
 </template>
 
 <script setup>
 import { ref, computed } from 'vue';
+import ShareStoreModal from './ShareStoreModal.vue';
 import {
   store,
   getCurrentStore,
@@ -69,6 +72,7 @@ const emit = defineEmits(['close']);
 const newStoreName = ref('');
 const copyCurrent = ref(false);
 const busy = ref(false);
+const shareTargetId = ref('');
 
 const currentStoreName = computed(() => getCurrentStore()?.name || '当前门店');
 

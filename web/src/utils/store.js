@@ -287,6 +287,15 @@ export async function renameStoreById(storeId, name) {
   showToast('门店名称已更新', 'success');
 }
 
+export async function toggleStoreShare(storeId, enabled) {
+  const res = await api.shareStore(store.apiBase, store.token, { storeId, enabled });
+  if (store.user && res.data?.stores) {
+    store.user.stores = res.data.stores;
+  }
+  showToast(res.message || (enabled ? '已开启分享' : '已关闭分享'), 'success');
+  return res.data;
+}
+
 export async function deleteStoreById(storeId) {
   const res = await api.deleteStore(store.apiBase, store.token, { storeId });
   store.user.stores = res.data.stores;
