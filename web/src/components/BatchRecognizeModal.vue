@@ -230,7 +230,13 @@ const allSelected = computed(() => items.value.length > 0 && selectedCount.value
 watch(
   () => props.open,
   (val) => {
-    if (!val) {
+    if (val) {
+      setTimeout(() => {
+        if (props.open && !photoPreview.value && !recognizing.value) {
+          pickPhoto('camera');
+        }
+      }, 150);
+    } else {
       resetState();
     }
   }
