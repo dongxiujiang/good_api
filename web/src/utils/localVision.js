@@ -323,7 +323,7 @@ export function compressDataUrl(input, maxSide = 1280, quality = 0.82) {
   });
 }
 
-export function cropImageByBox(imageDataUrl, box, padRatio = 0.08, maxSide = 480) {
+export function cropImageByBox(imageDataUrl, box, padRatio = 0.14, canvasSize = 600) {
   return new Promise((resolve) => {
     if (!imageDataUrl || !box) return resolve('');
     const img = new Image();
@@ -341,19 +341,27 @@ export function cropImageByBox(imageDataUrl, box, padRatio = 0.08, maxSide = 480
         const y2 = Math.min(ih, Math.round(((Number(box.y) || 0) + bh + padY) * ih));
         const cw = Math.max(16, x2 - x1);
         const ch = Math.max(16, y2 - y1);
-        let tw = cw;
-        let th = ch;
-        if (tw > maxSide || th > maxSide) {
-          const r = Math.min(maxSide / tw, maxSide / th);
-          tw = Math.max(1, Math.round(tw * r));
-          th = Math.max(1, Math.round(th * r));
-        }
+
+        // 输出规范 1:1 居中完整商品封面图（浅白留白底 + 完整等比居中，避免竖瓶/扁盒在列表卡片里被裁切残缺）
+        const size = Math.max(320, Math.min(800, Number(canvasSize) || 600));
+        const margin = Math.round(size * 0.04);
+        const inner = size - margin * 2;
+        const scale = Math.min(inner / cw, inner / ch);
+        const dw = Math.max(1, Math.round(cw * scale));
+        const dh = Math.max(1, Math.round(ch * scale));
+        const dx = Math.round((size - dw) / 2);
+        const dy = Math.round((size - dh) / 2);
+
         const canvas = document.createElement('canvas');
-        canvas.width = tw;
-        canvas.height = th;
+        canvas.width = size;
+        canvas.height = size;
         const ctx = canvas.getContext('2d');
-        ctx.drawImage(img, x1, y1, cw, ch, 0, 0, tw, th);
-        resolve(canvas.toDataURL('image/jpeg', 0.84));
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillRect(0, 0, size, size);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, x1, y1, cw, ch, dx, dy, dw, dh);
+        resolve(canvas.toDataURL('image/jpeg', 0.88));
       } catch {
         resolve('');
       }

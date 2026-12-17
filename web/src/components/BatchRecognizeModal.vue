@@ -514,7 +514,7 @@ async function runAiWholeImageAnalysis() {
         }
       }
       const finalBox = it.box;
-      const cropBase64 = await cropImageByBox(photoPreview.value, finalBox, 0.08, 520);
+      const cropBase64 = await cropImageByBox(photoPreview.value, finalBox, 0.14, 600);
       const barcode = bestLocal?.barcode || '';
 
       const normName = name.toLowerCase().replace(/\s+/g, '');
