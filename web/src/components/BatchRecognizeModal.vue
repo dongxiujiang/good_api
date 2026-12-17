@@ -10,8 +10,8 @@
           <button
             type="button"
             class="btn-sm"
-            @click="openVlmManager"
-            title="切换默认识别引擎或下载离线大模型"
+            @click="goToVlmSettings"
+            title="前往设置管理离线大模型"
           >
             {{ currentModeBadge }}
           </button>
@@ -90,9 +90,6 @@
               <span>相册选图</span>
             </button>
           </div>
-          <button type="button" class="vlm-manage-link" @click="openVlmManager">
-            管理 / 下载离线大模型（Qwen3-VL 2B / 4B）
-          </button>
         </div>
 
         <!-- 识别加载中 -->
@@ -317,95 +314,6 @@
       </div>
 
       <!-- 离线大模型下载与默认引擎设置弹窗 -->
-      <div v-if="vlmManagerOpen" class="exit-confirm-mask" @click.self="vlmManagerOpen = false">
-        <div class="vlm-manager-card">
-          <div class="crop-editor-header">
-            <span class="crop-editor-title">识别模式与离线大模型管理</span>
-            <button type="button" class="icon-btn" @click="vlmManagerOpen = false">
-              <X :size="18" />
-            </button>
-          </div>
-
-          <div class="vlm-section-label">拍照默认使用</div>
-          <div class="vlm-mode-bar" style="margin-bottom: 12px">
-            <button
-              type="button"
-              :class="['vlm-mode-pill', visionPrefs.defaultMode === 'online' && 'active']"
-              @click="setDefaultMode('online')"
-            >
-              在线 AI
-            </button>
-            <button
-              type="button"
-              :class="['vlm-mode-pill', visionPrefs.defaultMode === 'offline-vlm' && 'active']"
-              @click="setDefaultMode('offline-vlm')"
-            >
-              离线大模型
-            </button>
-            <button
-              type="button"
-              :class="['vlm-mode-pill', visionPrefs.defaultMode === 'offline-fast' && 'active']"
-              @click="setDefaultMode('offline-fast')"
-            >
-              极速框选
-            </button>
-          </div>
-
-          <div class="vlm-section-label">可选下载离线视觉大模型（魔搭国内高速源）</div>
-          <div v-if="!vlmStatus.nativeReady && isNativeApp" class="vlm-warn-tip">
-            当前 APK 尚未包含 MNN 离线大模型引擎，请先更新到 v2.2.0 以上 APK。
-          </div>
-
-          <div class="vlm-model-list">
-            <div v-for="m in vlmStatus.models" :key="m.id" class="vlm-model-item">
-              <div class="vlm-model-head">
-                <div class="vlm-model-name">
-                  <span>{{ m.name }}</span>
-                  <span v-if="m.recommendTag" class="vlm-rec-tag">{{ m.recommendTag }}</span>
-                </div>
-                <span :class="['vlm-status-pill', m.downloaded ? 'ok' : 'idle']">
-                  {{ m.downloaded ? `已下载 (${formatGb(m.diskBytes || m.approxBytes)})` : '未下载' }}
-                </span>
-              </div>
-              <div class="muted-sm" style="margin: 4px 0 8px">{{ m.subtitle }}</div>
-
-              <div v-if="vlmProgress.active && vlmProgress.modelId === m.id" class="vlm-prog-wrap">
-                <div class="vlm-prog-bar">
-                  <div class="vlm-prog-fill" :style="{ width: `${vlmProgress.percent}%` }"></div>
-                </div>
-                <div class="vlm-prog-text">
-                  <span>{{ vlmProgress.currentFile }} · {{ vlmProgress.percent }}%</span>
-                  <button type="button" class="btn-sm" @click="onCancelVlmDownload">取消</button>
-                </div>
-              </div>
-
-              <div v-else class="vlm-model-actions">
-                <template v-if="m.downloaded">
-                  <button
-                    type="button"
-                    :class="['btn-sm', visionPrefs.preferredVlmModel === m.id ? 'btn-primary' : '']"
-                    @click="selectPreferredVlm(m.id)"
-                  >
-                    {{ visionPrefs.preferredVlmModel === m.id ? '✓ 当前默认离线模型' : '设为离线默认' }}
-                  </button>
-                  <button type="button" class="btn-sm" @click="onDeleteVlmModel(m.id)">删除</button>
-                </template>
-                <template v-else>
-                  <button
-                    type="button"
-                    class="btn-sm btn-primary"
-                    :disabled="vlmProgress.active || !isNativeApp"
-                    @click="onDownloadVlmModel(m.id)"
-                  >
-                    下载模型（{{ formatGb(m.approxBytes) }}）
-                  </button>
-                </template>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-
       <!-- 退出草稿二次确认弹窗 -->
       <div v-if="showExitConfirm" class="exit-confirm-mask" @click.self="showExitConfirm = false">
         <div class="exit-confirm-card">
@@ -526,9 +434,6 @@ import {
   getVisionPrefs,
   saveVisionPrefs,
   getVlmModelsStatus,
-  downloadVlmModel,
-  cancelVlmDownload,
-  deleteVlmModel,
   analyzeBatchWithLocalVlm,
 } from '../utils/localVision.js';
 
@@ -544,21 +449,13 @@ const sampleAngleInput = ref(null);
 const cropStageRef = ref(null);
 let sampleAngleTarget = null;
 
-const isNativeApp = Capacitor.isNativePlatform();
 const visionPrefs = ref(getVisionPrefs());
-const vlmManagerOpen = ref(false);
 const vlmStatus = ref({
   nativeReady: false,
   downloading: false,
   activeDownloadModelId: '',
   loadedModelId: '',
   models: [],
-});
-const vlmProgress = ref({
-  active: false,
-  modelId: '',
-  percent: 0,
-  currentFile: '',
 });
 const recognizingText = ref('正在识别商品...');
 const recognizingSubtext = ref('首次启动模型需加载约 2–4 秒，后续识别更快');
@@ -728,6 +625,8 @@ watch(
   () => props.open,
   async (val) => {
     if (val) {
+      visionPrefs.value = getVisionPrefs();
+      refreshVlmStatus();
       if (!photoPreview.value && items.value.length === 0 && !recognizing.value) {
         const draft = await loadBatchDraft(getBatchDraftScope(store));
         if (draft && props.open) {
@@ -744,11 +643,6 @@ watch(
           return;
         }
       }
-      setTimeout(() => {
-        if (props.open && !photoPreview.value && !recognizing.value) {
-          pickPhoto('camera');
-        }
-      }, 150);
     } else {
       resetState();
     }
@@ -857,71 +751,20 @@ async function refreshVlmStatus() {
   } catch {}
 }
 
-async function openVlmManager() {
-  vlmManagerOpen.value = true;
-  await refreshVlmStatus();
-}
-
-function formatGb(bytes) {
-  const n = Number(bytes) || 0;
-  if (n <= 0) return '0 GB';
-  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+function goToVlmSettings() {
+  const hasDraftContent =
+    items.value.length > 0 || (typeof photoPreview.value === 'string' && photoPreview.value.startsWith('data:'));
+  if (hasDraftContent) {
+    flushSaveDraft();
+  }
+  emit('close');
+  store.activeTab = 'backup';
 }
 
 function setDefaultMode(mode) {
   visionPrefs.value = saveVisionPrefs({ defaultMode: mode });
   if (mode === 'offline-vlm' && !hasAnyDownloadedVlm.value) {
-    showToast('已切换默认离线大模型，请先下载 2B 或 4B 模型包', 'info', 3000);
-    openVlmManager();
-  }
-}
-
-function selectPreferredVlm(modelId) {
-  visionPrefs.value = saveVisionPrefs({ preferredVlmModel: modelId, defaultMode: 'offline-vlm' });
-  showToast(`已设为默认离线模型：${modelId === 'qwen3-vl-4b' ? 'Qwen3-VL-4B' : 'Qwen3-VL-2B'}`, 'success');
-}
-
-async function onDownloadVlmModel(modelId) {
-  if (vlmProgress.value.active) return;
-  vlmProgress.value = { active: true, modelId, percent: 0, currentFile: '正在连接魔搭下载源...' };
-  try {
-    const st = await downloadVlmModel(modelId, (ev) => {
-      if (ev?.status === 'completed' || ev?.status === 'cancelled' || ev?.status === 'error') {
-        vlmProgress.value.active = false;
-      } else {
-        vlmProgress.value = {
-          active: true,
-          modelId: ev?.modelId || modelId,
-          percent: Number(ev?.percent || 0),
-          currentFile: ev?.currentFile || '下载中...',
-        };
-      }
-    });
-    if (st) vlmStatus.value = st;
-    visionPrefs.value = saveVisionPrefs({ preferredVlmModel: modelId, defaultMode: 'offline-vlm' });
-    showToast('离线视觉大模型下载完成，已设为默认识别引擎', 'success', 3200);
-  } catch (err) {
-    showToast(err?.message || '下载未完成', 'info', 3000);
-  } finally {
-    vlmProgress.value.active = false;
-    await refreshVlmStatus();
-  }
-}
-
-async function onCancelVlmDownload() {
-  try {
-    await cancelVlmDownload();
-  } catch {}
-  vlmProgress.value.active = false;
-}
-
-async function onDeleteVlmModel(modelId) {
-  try {
-    const st = await deleteVlmModel(modelId);
-    if (st) vlmStatus.value = st;
-    showToast('已删除离线模型并释放存储空间', 'success');
-  } catch (err) {
-    showToast(err?.message || '删除失败', 'error');
+    showToast('尚未下载离线大模型，请前往「设置」页下载 2B 或 4B 模型包', 'info', 3200);
   }
 }
 
@@ -1005,7 +848,7 @@ async function processImageBlob(fileOrBlob) {
         return;
       }
     } else {
-      showToast('尚未下载离线大模型，先用极速框选识别（点右上角可下载 2B/4B）', 'info', 3600);
+      showToast('尚未下载离线大模型，先用极速框选识别（可前往「设置」页下载 2B/4B）', 'info', 3600);
     }
   }
 

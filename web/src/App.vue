@@ -46,8 +46,8 @@
               <span>收银结算</span>
             </button>
             <button :class="['nav-btn', store.activeTab === 'backup' && 'active']" @click="store.activeTab = 'backup'">
-              <Cloud :size="16" />
-              <span>云备份</span>
+              <Settings :size="16" />
+              <span>设置</span>
             </button>
           </nav>
 
@@ -132,8 +132,8 @@
             <span>结算</span>
           </button>
           <button :class="['bnav-item', store.activeTab === 'backup' && 'active']" @click="store.activeTab = 'backup'">
-            <Cloud :size="21" :stroke-width="store.activeTab === 'backup' ? 2.3 : 1.8" />
-            <span>云备份</span>
+            <Settings :size="21" :stroke-width="store.activeTab === 'backup' ? 2.3 : 1.8" />
+            <span>设置</span>
           </button>
         </nav>
 
@@ -165,7 +165,7 @@
 import { ref, computed, onMounted } from 'vue';
 import { Capacitor } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
-import { Package, PlusCircle, ShoppingCart, Cloud, Store, User, ChevronDown, Share2 } from 'lucide-vue-next';
+import { Package, PlusCircle, ShoppingCart, Settings, Store, User, ChevronDown, Share2 } from 'lucide-vue-next';
 import { store, initStore, openAddPage, getCurrentStore, switchStore, refreshServerState, showToast } from './utils/store.js';
 import { initOta } from './utils/ota.js';
 import PublicShopView from './views/PublicShopView.vue';

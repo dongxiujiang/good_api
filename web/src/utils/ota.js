@@ -14,10 +14,10 @@ export async function initOta() {
   } catch (err) {
     console.warn('[ota] notifyAppReady failed:', err?.message || err);
   }
-  // 延迟 2 秒在后台静默检查更新，不阻塞首屏渲染
+  // 打开软件后立即在后台静默检查更新，不阻塞首屏渲染
   setTimeout(() => {
     checkOtaUpdate({ manual: false });
-  }, 2000);
+  }, 500);
 }
 
 export async function checkOtaUpdate({ manual = false } = {}) {
@@ -82,6 +82,16 @@ export async function checkOtaUpdate({ manual = false } = {}) {
 
     if (remote.sha256) {
       localStorage.setItem(OTA_SHA_KEY, remote.sha256);
+    }
+
+    // 打开软件时的自动检查：全程静默下载并生效，不弹确认框打断用户
+    if (!manual) {
+      if (!store.batchRecognizeOpen && store.activeTab !== 'add') {
+        await CapacitorUpdater.set({ id: bundle.id });
+      } else {
+        await CapacitorUpdater.next({ id: bundle.id });
+      }
+      return;
     }
 
     const sizeMb = remote.size ? `${(remote.size / 1024).toFixed(0)} KB` : '';

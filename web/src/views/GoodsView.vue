@@ -140,12 +140,12 @@
     <!-- 空状态 -->
     <div v-if="displayList.length === 0" class="empty-box card">
       <Package :size="40" class="empty-lucide" />
-      <p v-if="store.goodsList.length === 0">暂无商品数据，请点击「添加商品」或前往「云备份」拉取旧数据。</p>
+      <p v-if="store.goodsList.length === 0">暂无商品数据，请点击「添加商品」或前往「设置」拉取云端备份。</p>
       <p v-else>当前分类或搜索条件下没有匹配的商品。</p>
       <div class="row-gap center">
         <button class="btn btn-primary" @click="openAddPage({ mode: 'add' })">添加商品</button>
         <button v-if="store.goodsList.length === 0" class="btn btn-outline" @click="store.activeTab = 'backup'">
-          前往云备份导入
+          前往设置导入
         </button>
       </div>
     </div>
