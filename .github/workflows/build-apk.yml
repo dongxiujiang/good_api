@@ -54,8 +54,9 @@ jobs:
           curl -fSL --retry 3 -o /tmp/shitu_dl/rec.tar \
             "https://paddle-imagenet-models-name.bj.bcebos.com/dygraph/rec/models/inference/PP-ShiTuV2/general_PPLCNetV2_base_pretrained_v1.0_infer.tar"
           tar -xf /tmp/shitu_dl/rec.tar -C /tmp/shitu_dl
-          python3 -m pip install -q "paddle2onnx==1.3.1"
-          python3 - << 'PYEOF'
+          python3 -m venv /tmp/p2o_venv
+          /tmp/p2o_venv/bin/pip install -q "paddle2onnx==1.3.1" onnx
+          /tmp/p2o_venv/bin/python - << 'PYEOF'
           import sys, types
           sys.modules['paddle'] = types.ModuleType('paddle')
           import paddle2onnx
@@ -67,7 +68,7 @@ jobs:
               enable_onnx_checker=True,
           )
           PYEOF
-          rm -rf /tmp/shitu_dl
+          rm -rf /tmp/shitu_dl /tmp/p2o_venv
           ls -lh "$MODEL_DIR"
 
       - name: Download MNN 3.6.2 Android LLM runtime & headers
