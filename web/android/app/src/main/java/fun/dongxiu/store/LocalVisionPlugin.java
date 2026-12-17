@@ -210,35 +210,33 @@ public class LocalVisionPlugin extends Plugin {
                 int imgW = bitmap.getWidth();
                 int imgH = bitmap.getHeight();
 
-                List<OnnxVisionEngine.ProductBox> boxes =
+                // 阶段 1：默认并行跑 SKU-110K 货架检测 + COCO 通用多目标检测，并滤除键盘按键误框
+                List<OnnxVisionEngine.ProductBox> skuBoxes =
                         onnxEngine.detectProducts(bitmap, confThresh, 0.45f, maxItems);
-                String detectorMode = "sku110k";
+                List<OnnxVisionEngine.ProductBox> generalBoxes = new ArrayList<>();
+                try {
+                    generalBoxes = onnxEngine.detectGeneralObjects(bitmap, 0.25f, 0.45f, maxItems);
+                } catch (Exception ignored) {}
 
-                // 阶段 2+3 融合：货架模型检出 < 3 件时（如散放桌面/新品类混合场景），
-                // 同时融合 COCO 通用多目标 + SKU-110K 低阈值 + ML Kit 无类别多物体检测并去重，避免漏框
+                List<OnnxVisionEngine.ProductBox> stage1Merged =
+                        onnxEngine.filterKeyboardNoise(skuBoxes, generalBoxes, imgW, imgH);
+                List<OnnxVisionEngine.ProductBox> boxes =
+                        onnxEngine.mergeAndSortBoxes(stage1Merged, null, 0.45f, maxItems, imgW, imgH);
+                String detectorMode = (!skuBoxes.isEmpty() && !generalBoxes.isEmpty())
+                        ? "multi-fusion"
+                        : (!generalBoxes.isEmpty() ? "yolo11n-general" : "sku110k");
+
+                // 阶段 2：若融合后仍 < 3 件，再补充低阈值 SKU-110K (0.14) + ML Kit 无类别多物体检测
                 if (boxes.size() < 3) {
+                    List<OnnxVisionEngine.ProductBox> extraSku = new ArrayList<>();
+                    try {
+                        extraSku = onnxEngine.detectProducts(bitmap, 0.14f, 0.45f, maxItems);
+                    } catch (Exception ignored) {}
+
                     List<OnnxVisionEngine.ProductBox> fused = new ArrayList<>(boxes);
-                    boolean addedGeneral = false;
-                    boolean addedLowSku = false;
-                    boolean addedMlKit = false;
-
-                    try {
-                        List<OnnxVisionEngine.ProductBox> generalBoxes =
-                                onnxEngine.detectGeneralObjects(bitmap, 0.20f, 0.45f, maxItems);
-                        if (!generalBoxes.isEmpty()) {
-                            fused.addAll(generalBoxes);
-                            addedGeneral = true;
-                        }
-                    } catch (Exception ignored) {}
-
-                    try {
-                        List<OnnxVisionEngine.ProductBox> lowSkuBoxes =
-                                onnxEngine.detectProducts(bitmap, 0.14f, 0.45f, maxItems);
-                        if (!lowSkuBoxes.isEmpty()) {
-                            fused.addAll(lowSkuBoxes);
-                            addedLowSku = true;
-                        }
-                    } catch (Exception ignored) {}
+                    if (!extraSku.isEmpty()) {
+                        fused.addAll(onnxEngine.filterKeyboardNoise(extraSku, generalBoxes, imgW, imgH));
+                    }
 
                     try {
                         InputImage wholeInput = InputImage.fromBitmap(bitmap, 0);
@@ -253,7 +251,6 @@ public class LocalVisionPlugin extends Plugin {
                                 int y2 = Math.min(imgH, r.bottom);
                                 if ((x2 - x1) >= minSide && (y2 - y1) >= minSide) {
                                     fused.add(new OnnxVisionEngine.ProductBox(x1, y1, x2, y2, 0.42f));
-                                    addedMlKit = true;
                                 }
                             }
                         }
@@ -261,16 +258,7 @@ public class LocalVisionPlugin extends Plugin {
 
                     if (!fused.isEmpty()) {
                         boxes = onnxEngine.mergeAndSortBoxes(fused, null, 0.45f, maxItems, imgW, imgH);
-                        int sources = (addedGeneral ? 1 : 0) + (addedLowSku ? 1 : 0) + (addedMlKit ? 1 : 0);
-                        if (sources >= 2) {
-                            detectorMode = "multi-fusion";
-                        } else if (addedGeneral) {
-                            detectorMode = "yolo11n-general";
-                        } else if (addedMlKit) {
-                            detectorMode = "mlkit-object";
-                        } else if (addedLowSku) {
-                            detectorMode = "sku110k-low";
-                        }
+                        detectorMode = "multi-fusion";
                     }
                 }
 

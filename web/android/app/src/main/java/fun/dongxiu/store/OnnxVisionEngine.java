@@ -51,13 +51,19 @@ public class OnnxVisionEngine {
         public float x2;
         public float y2;
         public float confidence;
+        public int classId;
 
         public ProductBox(float x1, float y1, float x2, float y2, float confidence) {
+            this(x1, y1, x2, y2, confidence, -1);
+        }
+
+        public ProductBox(float x1, float y1, float x2, float y2, float confidence, int classId) {
             this.x1 = x1;
             this.y1 = y1;
             this.x2 = x2;
             this.y2 = y2;
             this.confidence = confidence;
+            this.classId = classId;
         }
     }
 
@@ -345,11 +351,81 @@ public class OnnxVisionEngine {
                 y2 = Math.max(0f, Math.min(inp.origH, y2));
 
                 if ((x2 - x1) < minSide || (y2 - y1) < minSide) continue;
-                candidates.add(new ProductBox(x1, y1, x2, y2, bestConf));
+                candidates.add(new ProductBox(x1, y1, x2, y2, bestConf, bestCls));
             }
         }
 
         return nmsAndSortBoxes(candidates, iouThresh, maxBoxes, inp.origW, inp.origH, true);
+    }
+
+    /**
+     * 过滤掉 SKU-110K 误将笔记本键盘网格按键当成小商品的细碎误框，
+     * 同时当键盘大框下方/上方已有明显前景商品覆盖时，剔除占画面过大的背景键盘框。
+     */
+    public List<ProductBox> filterKeyboardNoise(
+            List<ProductBox> skuBoxes,
+            List<ProductBox> generalBoxes,
+            int origW,
+            int origH
+    ) {
+        List<ProductBox> keyboards = new ArrayList<>();
+        List<ProductBox> foregroundGeneral = new ArrayList<>();
+        if (generalBoxes != null) {
+            for (ProductBox b : generalBoxes) {
+                if (b.classId == 66) { // COCO keyboard
+                    keyboards.add(b);
+                } else {
+                    foregroundGeneral.add(b);
+                }
+            }
+        }
+
+        List<ProductBox> cleanedSku = new ArrayList<>();
+        if (skuBoxes != null) {
+            for (ProductBox sb : skuBoxes) {
+                boolean isKeyNoise = false;
+                float cx = (sb.x1 + sb.x2) * 0.5f;
+                float cy = (sb.y1 + sb.y2) * 0.5f;
+                float sArea = Math.max(1f, (sb.x2 - sb.x1) * (sb.y2 - sb.y1));
+                for (ProductBox kb : keyboards) {
+                    float kbArea = Math.max(1f, (kb.x2 - kb.x1) * (kb.y2 - kb.y1));
+                    if (cx >= kb.x1 && cx <= kb.x2 && cy >= kb.y1 && cy <= kb.y2 && (sArea / kbArea) < 0.18f) {
+                        isKeyNoise = true;
+                        break;
+                    }
+                }
+                if (!isKeyNoise) {
+                    cleanedSku.add(sb);
+                }
+            }
+        }
+
+        // 若某键盘框占画面 >35% 且上面放着其他前景商品（如一罐口香糖放在键盘上拍），视该键盘为背景垫面并过滤
+        float imgArea = Math.max(1f, (float) origW * origH);
+        List<ProductBox> combined = new ArrayList<>(cleanedSku);
+        combined.addAll(foregroundGeneral);
+        for (ProductBox kb : keyboards) {
+            float kbArea = Math.max(1f, (kb.x2 - kb.x1) * (kb.y2 - kb.y1));
+            boolean isSurfaceUnderItem = false;
+            if (kbArea / imgArea > 0.35f) {
+                for (ProductBox fg : foregroundGeneral) {
+                    float xx1 = Math.max(kb.x1, fg.x1);
+                    float yy1 = Math.max(kb.y1, fg.y1);
+                    float xx2 = Math.min(kb.x2, fg.x2);
+                    float yy2 = Math.min(kb.y2, fg.y2);
+                    float inter = Math.max(0f, xx2 - xx1) * Math.max(0f, yy2 - yy1);
+                    float fgArea = Math.max(1f, (fg.x2 - fg.x1) * (fg.y2 - fg.y1));
+                    if (inter / fgArea > 0.15f) {
+                        isSurfaceUnderItem = true;
+                        break;
+                    }
+                }
+            }
+            if (!isSurfaceUnderItem) {
+                combined.add(kb);
+            }
+        }
+        return combined;
     }
 
     public List<ProductBox> mergeAndSortBoxes(

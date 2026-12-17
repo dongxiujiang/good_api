@@ -296,6 +296,94 @@ export function dataUrlToBlob(dataUrl) {
   return new Blob([arr], { type: mime });
 }
 
+export function compressDataUrl(input, maxSide = 1280, quality = 0.82) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        let w = img.naturalWidth || img.width;
+        let h = img.naturalHeight || img.height;
+        if (w > maxSide || h > maxSide) {
+          const ratio = Math.min(maxSide / w, maxSide / h);
+          w = Math.max(1, Math.round(w * ratio));
+          h = Math.max(1, Math.round(h * ratio));
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, w, h);
+        resolve(canvas.toDataURL('image/jpeg', quality));
+      } catch (err) {
+        reject(err);
+      }
+    };
+    img.onerror = () => reject(new Error('图片压缩失败'));
+    img.src = input;
+  });
+}
+
+export function cropImageByBox(imageDataUrl, box, padRatio = 0.08, maxSide = 480) {
+  return new Promise((resolve) => {
+    if (!imageDataUrl || !box) return resolve('');
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const iw = img.naturalWidth || img.width;
+        const ih = img.naturalHeight || img.height;
+        const bw = Math.max(0.05, Number(box.w) || 0.2);
+        const bh = Math.max(0.05, Number(box.h) || 0.2);
+        const padX = bw * padRatio;
+        const padY = bh * padRatio;
+        const x1 = Math.max(0, Math.round(((Number(box.x) || 0) - padX) * iw));
+        const y1 = Math.max(0, Math.round(((Number(box.y) || 0) - padY) * ih));
+        const x2 = Math.min(iw, Math.round(((Number(box.x) || 0) + bw + padX) * iw));
+        const y2 = Math.min(ih, Math.round(((Number(box.y) || 0) + bh + padY) * ih));
+        const cw = Math.max(16, x2 - x1);
+        const ch = Math.max(16, y2 - y1);
+        let tw = cw;
+        let th = ch;
+        if (tw > maxSide || th > maxSide) {
+          const r = Math.min(maxSide / tw, maxSide / th);
+          tw = Math.max(1, Math.round(tw * r));
+          th = Math.max(1, Math.round(th * r));
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = tw;
+        canvas.height = th;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, x1, y1, cw, ch, 0, 0, tw, th);
+        resolve(canvas.toDataURL('image/jpeg', 0.84));
+      } catch {
+        resolve('');
+      }
+    };
+    img.onerror = () => resolve('');
+    img.src = imageDataUrl;
+  });
+}
+
+export function computeBoxIoU(a, b) {
+  if (!a || !b) return 0;
+  const ax1 = Number(a.x) || 0;
+  const ay1 = Number(a.y) || 0;
+  const ax2 = ax1 + (Number(a.w) || 0);
+  const ay2 = ay1 + (Number(a.h) || 0);
+  const bx1 = Number(b.x) || 0;
+  const by1 = Number(b.y) || 0;
+  const bx2 = bx1 + (Number(b.w) || 0);
+  const by2 = by1 + (Number(b.h) || 0);
+  const xx1 = Math.max(ax1, bx1);
+  const yy1 = Math.max(ay1, by1);
+  const xx2 = Math.min(ax2, bx2);
+  const yy2 = Math.min(ay2, by2);
+  const inter = Math.max(0, xx2 - xx1) * Math.max(0, yy2 - yy1);
+  if (inter <= 0) return 0;
+  const areaA = Math.max(1e-6, (ax2 - ax1) * (ay2 - ay1));
+  const areaB = Math.max(1e-6, (bx2 - bx1) * (by2 - by1));
+  return inter / (areaA + areaB - inter);
+}
+
 function isNoiseLine(text) {
   const t = String(text || '').trim();
   if (t.length < 2) return true;

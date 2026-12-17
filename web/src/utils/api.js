@@ -199,6 +199,14 @@ export const api = {
       body: JSON.stringify(record),
     });
   },
+  analyzeBatchVision(base, ctx, { imageBase64, existingCategories = [] }) {
+    return requestJson(base, '/api/vision/analyze-batch', {
+      ...ctx,
+      method: 'POST',
+      timeoutMs: 42000,
+      body: JSON.stringify({ imageBase64, existingCategories }),
+    });
+  },
   imageUrl(base, { backupName, filename, storeId, token }) {
     if (!backupName || !filename) return '';
     const params = new URLSearchParams();

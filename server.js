@@ -30,6 +30,14 @@ const SMS_PROVIDER = (process.env.SMS_PROVIDER || '').trim().toLowerCase(); // '
 const SMS_WEBHOOK_URL = (process.env.SMS_WEBHOOK_URL || '').trim();
 const SMS_WEBHOOK_TOKEN = (process.env.SMS_WEBHOOK_TOKEN || '').trim();
 
+// 智谱免费视觉多模态模型配置（GLM_API_KEY 仅配置在服务端 .env，绝不暴露给前端或提交 Git）
+const GLM_API_KEY = (process.env.GLM_API_KEY || '').trim();
+const GLM_API_URL = (process.env.GLM_API_URL || 'https://open.bigmodel.cn/api/paas/v4/chat/completions').trim();
+const GLM_VISION_MODELS = (process.env.GLM_VISION_MODELS || 'glm-4.6v-flash,glm-4v-flash')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+
 const DATA_DIR = path.join(__dirname, 'data');
 const LEGACY_BACKUPS_DIR = path.join(DATA_DIR, 'backups');
 const LEGACY_META_FILE = path.join(DATA_DIR, 'meta.json');
@@ -503,6 +511,7 @@ app.get('/api/health', (req, res) => {
     emailConfigured: isEmailConfigured(),
     smtpUser: SMTP_USER,
     smsConfigured: Boolean(SMS_PROVIDER === 'webhook' && SMS_WEBHOOK_URL),
+    visionAiConfigured: Boolean(GLM_API_KEY),
     timestamp: new Date().toLocaleString(),
   });
 });
@@ -1259,6 +1268,149 @@ app.post('/api/sales', requireAuth, (req, res) => {
     res.json({ code: 0, message: '收银记录已保存', data: entry });
   } catch (error) {
     res.status(500).json({ code: 1, message: '保存收银记录失败' });
+  }
+});
+
+// 免费在线多模态整图商品分析（优先 glm-4.6v-flash，限流时自动降级 glm-4v-flash）
+app.post('/api/vision/analyze-batch', requireAuth, async (req, res) => {
+  try {
+    if (!GLM_API_KEY) {
+      return res.status(503).json({ code: 1, message: '服务端尚未配置 GLM_API_KEY，当前仅支持端侧离线识别' });
+    }
+    const rawImg = String(req.body?.imageBase64 || '').trim();
+    if (!rawImg) {
+      return res.status(400).json({ code: 1, message: '缺少图片数据' });
+    }
+    if (rawImg.length > 8 * 1024 * 1024) {
+      return res.status(413).json({ code: 1, message: '图片体积过大，请压缩后再试' });
+    }
+    const imageUrl = rawImg.startsWith('data:image/') ? rawImg : `data:image/jpeg;base64,${rawImg}`;
+    const existingCategories = Array.isArray(req.body?.existingCategories)
+      ? req.body.existingCategories.map((c) => String(c || '').trim()).filter(Boolean).slice(0, 40)
+      : [];
+
+    const catHint = existingCategories.length
+      ? `店铺现有分类：${existingCategories.join('、')}。若商品属于现有分类请优先复用；若属于全新商品品类，请给出简洁合理的中文新品类名（如：数码配件、办公文具、居家日用、个护清洁等）。`
+      : '请为每件商品给出简洁合理的中文分类名（如：饮料、零食、日化、数码配件、办公文具等）。';
+
+    const prompt = `你是零售/便利店商品上架助手。请先整体理解照片场景，严格区分「真正需要上架的商品」与「无关背景杂物」（如办公桌、电脑屏幕、键盘、网线、插线板、货架栏杆、人手等，这些背景不要列为商品）。
+${catHint}
+请针对画面中所有清晰可见的待上架商品，仅输出严格 JSON（不要输出解释文字），格式如下：
+{
+  "scene": "一句话概括照片整体内容",
+  "items": [
+    {
+      "name": "完整商品名称（品牌+品名+口味/款型）",
+      "category": "建议分类名",
+      "specs": [{"key": "规格名", "value": "规格值"}],
+      "bbox_2d": [ymin, xmin, ymax, xmax],
+      "confidence": 0.95
+    }
+  ]
+}
+注意：bbox_2d 为 0~1000 归一化坐标；同图出现多件完全相同商品时可去重只保留 1 条或标注不同口味。`;
+
+    let lastErr = '';
+    for (const model of GLM_VISION_MODELS) {
+      const controller = new AbortController();
+      const timeoutMs = model.includes('4.6') ? 14000 : 28000;
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const payload = {
+          model,
+          messages: [
+            {
+              role: 'user',
+              content: [
+                { type: 'image_url', image_url: { url: imageUrl } },
+                { type: 'text', text: prompt },
+              ],
+            },
+          ],
+          temperature: 0.1,
+        };
+        if (model.includes('4.6')) {
+          payload.thinking = { type: 'disabled' };
+        }
+        const resp = await fetch(GLM_API_URL, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${GLM_API_KEY}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
+        clearTimeout(timer);
+
+        const text = await resp.text();
+        if (!resp.ok) {
+          lastErr = `${model} HTTP ${resp.status}`;
+          continue;
+        }
+        const parsedResp = JSON.parse(text);
+        const content = String(parsedResp?.choices?.[0]?.message?.content || '').trim();
+        const cleaned = content
+          .replace(/^```(?:json)?\s*/i, '')
+          .replace(/\s*```$/i, '')
+          .trim();
+        const jsonStart = cleaned.indexOf('{');
+        const jsonEnd = cleaned.lastIndexOf('}');
+        if (jsonStart < 0 || jsonEnd <= jsonStart) {
+          lastErr = `${model} 返回内容非 JSON`;
+          continue;
+        }
+        const resultObj = JSON.parse(cleaned.slice(jsonStart, jsonEnd + 1));
+        const rawItems = Array.isArray(resultObj.items) ? resultObj.items : [];
+        const items = rawItems
+          .map((it, idx) => {
+            const name = String(it?.name || '').trim();
+            if (!name) return null;
+            const b = Array.isArray(it?.bbox_2d) && it.bbox_2d.length === 4 ? it.bbox_2d.map(Number) : null;
+            let box = { x: 0, y: 0, w: 1, h: 1 };
+            if (b && b.every((n) => Number.isFinite(n))) {
+              const ymin = Math.max(0, Math.min(1000, b[0])) / 1000;
+              const xmin = Math.max(0, Math.min(1000, b[1])) / 1000;
+              const ymax = Math.max(0, Math.min(1000, b[2])) / 1000;
+              const xmax = Math.max(0, Math.min(1000, b[3])) / 1000;
+              if (xmax > xmin + 0.02 && ymax > ymin + 0.02) {
+                box = { x: xmin, y: ymin, w: xmax - xmin, h: ymax - ymin };
+              }
+            }
+            const specs = Array.isArray(it?.specs)
+              ? it.specs
+                  .map((s) => ({ key: String(s?.key || '').trim(), value: String(s?.value || '').trim() }))
+                  .filter((s) => s.key && s.value)
+                  .slice(0, 6)
+              : [];
+            return {
+              index: idx + 1,
+              name,
+              category: String(it?.category || '').trim(),
+              attrs: specs,
+              box,
+              confidence: Number(it?.confidence) || 0.9,
+            };
+          })
+          .filter(Boolean);
+
+        return res.json({
+          code: 0,
+          data: {
+            model,
+            scene: String(resultObj.scene || '').trim(),
+            items,
+          },
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        lastErr = `${model}: ${err?.name === 'AbortError' ? '请求超时' : err?.message || '调用失败'}`;
+      }
+    }
+
+    return res.status(502).json({ code: 1, message: `在线 AI 识别暂不可用（${lastErr || '服务繁忙'}），已保留本地离线结果` });
+  } catch (error) {
+    return res.status(500).json({ code: 1, message: '在线 AI 识别异常' });
   }
 });
 

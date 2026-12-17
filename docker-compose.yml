@@ -17,6 +17,8 @@ services:
       - SMTP_PASS=${SMTP_PASS:-}
       - SMTP_FROM=${SMTP_FROM:-}
       - DELETE_PASSWORD=${DELETE_PASSWORD:-dongxiu}
+      - GLM_API_KEY=${GLM_API_KEY:-}
+      - GLM_VISION_MODELS=${GLM_VISION_MODELS:-glm-4.6v-flash,glm-4v-flash}
     mem_limit: 256m
     memswap_limit: 256m
     logging:

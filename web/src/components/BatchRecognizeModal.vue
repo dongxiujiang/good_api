@@ -80,12 +80,23 @@
                 <template v-if="detectorModeLabel">（{{ detectorModeLabel }}）</template>
               </span>
               <div class="batch-stage-btns">
+                <button
+                  type="button"
+                  class="btn-sm btn-primary"
+                  :disabled="aiAnalyzing || !photoPreview"
+                  @click="runAiWholeImageAnalysis"
+                >
+                  {{ aiAnalyzing ? 'AI精析中...' : '✨ AI整图精析' }}
+                </button>
                 <button type="button" class="btn-sm" @click="toggleSelectAll">
                   {{ allSelected ? '全不选' : '全选' }}
                 </button>
                 <button type="button" class="btn-sm" @click="pickPhoto('camera')">重拍</button>
                 <button type="button" class="btn-sm" @click="pickPhoto('gallery')">换图</button>
               </div>
+            </div>
+            <div v-if="aiScene" class="batch-ai-scene">
+              ✨ {{ aiModelUsed ? `[${aiModelUsed}] ` : '' }}整图理解：{{ aiScene }}
             </div>
           </div>
 
@@ -248,10 +259,14 @@ import { Capacitor } from '@capacitor/core';
 import { Camera as CapCamera, CameraResultType, CameraSource } from '@capacitor/camera';
 import { Camera, Image as ImageIcon, Sparkles, X } from 'lucide-vue-next';
 import { store, upsertGoods, saveCategoriesList, showToast } from '../utils/store.js';
+import { api } from '../utils/api.js';
 import {
   isLocalVisionSupported,
   recognizeAllGoodsLocally,
   dataUrlToBlob,
+  compressDataUrl,
+  cropImageByBox,
+  computeBoxIoU,
 } from '../utils/localVision.js';
 
 const props = defineProps({
@@ -264,6 +279,9 @@ const galleryInput = ref(null);
 
 const photoPreview = ref('');
 const recognizing = ref(false);
+const aiAnalyzing = ref(false);
+const aiScene = ref('');
+const aiModelUsed = ref('');
 const saving = ref(false);
 const savedProgress = ref(0);
 const fallbackWholeImage = ref(false);
@@ -282,6 +300,7 @@ const apkDownloadUrl = computed(() => {
 const selectedCount = computed(() => items.value.filter((i) => i.selected).length);
 const allSelected = computed(() => items.value.length > 0 && selectedCount.value === items.value.length);
 const detectorModeLabel = computed(() => {
+  if (aiModelUsed.value) return `在线AI精析 · ${aiModelUsed.value}`;
   if (fallbackWholeImage.value || detectorMode.value === 'whole-image') return '整图兜底';
   if (detectorMode.value === 'multi-fusion') return '多模型融合检测';
   if (detectorMode.value === 'yolo11n-general') return '通用多物体检测';
@@ -317,9 +336,13 @@ watch(
 function resetState() {
   photoPreview.value = '';
   recognizing.value = false;
+  aiAnalyzing.value = false;
+  aiScene.value = '';
+  aiModelUsed.value = '';
   saving.value = false;
   savedProgress.value = 0;
   fallbackWholeImage.value = false;
+  detectorMode.value = '';
   activeIndex.value = 0;
   items.value = [];
   errorMsg.value = '';
@@ -332,11 +355,6 @@ function closeModal() {
 }
 
 async function pickPhoto(source) {
-  if (!isLocalVisionSupported()) {
-    errorMsg.value = '端侧多商品离线识图仅在安卓 App 内可用';
-    showToast(errorMsg.value, 'info');
-    return;
-  }
   errorMsg.value = '';
   isOldApkError.value = false;
   if (Capacitor.isNativePlatform()) {
@@ -381,9 +399,28 @@ async function processImageBlob(fileOrBlob) {
   items.value = [];
   fallbackWholeImage.value = false;
   detectorMode.value = '';
+  aiScene.value = '';
+  aiModelUsed.value = '';
   try {
     photoPreview.value = URL.createObjectURL(fileOrBlob);
   } catch {}
+  if (!isLocalVisionSupported()) {
+    try {
+      const reader = new FileReader();
+      const dataUrl = await new Promise((resolve, reject) => {
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('读取图片失败'));
+        reader.readAsDataURL(fileOrBlob);
+      });
+      photoPreview.value = await compressDataUrl(dataUrl, 1600, 0.86);
+      recognizing.value = false;
+      await runAiWholeImageAnalysis();
+    } catch (err) {
+      errorMsg.value = `图片读取失败：${err?.message || err}`;
+      recognizing.value = false;
+    }
+    return;
+  }
   try {
     const res = await recognizeAllGoodsLocally(fileOrBlob, {
       storeCategories: store.categories,
@@ -416,6 +453,99 @@ async function processImageBlob(fileOrBlob) {
     showToast(errorMsg.value, 'error', 4000);
   } finally {
     recognizing.value = false;
+  }
+}
+
+async function runAiWholeImageAnalysis() {
+  if (!photoPreview.value || aiAnalyzing.value) return;
+  if (!store.token) {
+    showToast('请先登录账号后再使用在线 AI 整图精析', 'info');
+    return;
+  }
+  aiAnalyzing.value = true;
+  try {
+    const compressed = await compressDataUrl(photoPreview.value, 1280, 0.82);
+    const resp = await api.analyzeBatchVision(
+      store.apiBase,
+      { token: store.token, storeId: store.activeStoreId },
+      { imageBase64: compressed, existingCategories: store.categories }
+    );
+    const data = resp?.data || {};
+    const aiItems = Array.isArray(data.items) ? data.items : [];
+    aiScene.value = data.scene || '';
+    aiModelUsed.value = data.model || 'glm-4v-flash';
+    fallbackWholeImage.value = false;
+
+    if (aiItems.length === 0) {
+      showToast('AI 整图分析未发现待上架商品，已保留本地识别结果', 'info', 3000);
+      return;
+    }
+
+    const prevLocalItems = [...items.value];
+    const seenNames = new Map();
+    const mapped = [];
+    for (let i = 0; i < aiItems.length; i++) {
+      const it = aiItems[i];
+      const name = String(it.name || '').trim();
+      const rawCat = String(it.category || '').trim();
+      const matchedCat = store.categories.find((c) => c === rawCat) || '';
+      const suggestedCat = matchedCat ? '' : rawCat;
+
+      let bestLocal = null;
+      let bestIoU = 0.2;
+      for (const loc of prevLocalItems) {
+        const sc = computeBoxIoU(it.box, loc.box);
+        if (sc > bestIoU) {
+          bestIoU = sc;
+          bestLocal = loc;
+        }
+      }
+      const finalBox = bestLocal ? bestLocal.box : it.box;
+      const cropBase64 =
+        bestLocal?.cropBase64 || (await cropImageByBox(photoPreview.value, finalBox, 0.1, 480));
+      const barcode = bestLocal?.barcode || '';
+
+      const normName = name.toLowerCase().replace(/\s+/g, '');
+      let duplicate = null;
+      if (normName.length >= 2) {
+        const inStore = store.goodsList.find(
+          (g) => String(g.name || '').toLowerCase().replace(/\s+/g, '') === normName
+        );
+        if (inStore) {
+          duplicate = { reason: '同品名', goods: inStore };
+        } else if (seenNames.has(normName)) {
+          duplicate = { reason: '同图重复', goods: { name: `#${seenNames.get(normName)}` } };
+        } else {
+          seenNames.set(normName, i + 1);
+        }
+      }
+
+      mapped.push({
+        index: i + 1,
+        confidence: Number(it.confidence) || 0.9,
+        box: finalBox,
+        cropBase64,
+        name,
+        candidates: [name],
+        category: matchedCat,
+        suggestedCategory: suggestedCat,
+        categorySource: matchedCat ? 'ai-exact' : 'ai-suggest',
+        barcode,
+        attrs: Array.isArray(it.attrs) ? it.attrs : [],
+        price: '',
+        purchasePrice: '',
+        selected: !duplicate && Boolean(name),
+        duplicate,
+        rawLineCount: 1,
+      });
+    }
+    items.value = mapped;
+    activeIndex.value = mapped[0]?.index || 0;
+    showToast(`AI 整图精析完成：识别出 ${mapped.length} 件商品`, 'success');
+  } catch (err) {
+    showToast(err?.message || '在线 AI 整图精析暂不可用，已保留本地离线结果', 'error', 3600);
+  } finally {
+    aiAnalyzing.value = false;
   }
 }
 
