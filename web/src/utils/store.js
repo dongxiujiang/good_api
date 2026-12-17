@@ -445,7 +445,7 @@ export function findGoodsByCode(code, excludeId = null) {
   return store.goodsList.find((g) => String(g.code || '').trim() === c && g.id !== excludeId) || null;
 }
 
-export async function upsertGoods(payload, imageBlob = null) {
+export async function upsertGoods(payload, imageBlob = null, extraSampleBlobs = []) {
   const isEdit = Boolean(payload.id && store.goodsList.some((g) => g.id === payload.id));
   const id = isEdit ? payload.id : generateGoodsId();
   const { profit, profitRate } = computeProfit(payload.price, payload.purchasePrice);
@@ -453,6 +453,9 @@ export async function upsertGoods(payload, imageBlob = null) {
   const imageName = normalizeImageName(payload.image || payload.imageFileName);
   const prevGoods = isEdit ? store.goodsList.find((g) => g.id === id) : null;
   const oldImageName = normalizeImageName(prevGoods?.image || prevGoods?.imageFileName);
+  const existingSamples = Array.isArray(payload.sampleImages)
+    ? payload.sampleImages.map((s) => normalizeImageName(s)).filter(Boolean)
+    : (Array.isArray(prevGoods?.sampleImages) ? prevGoods.sampleImages.map((s) => normalizeImageName(s)).filter(Boolean) : []);
 
   const normalized = {
     id,
@@ -471,6 +474,7 @@ export async function upsertGoods(payload, imageBlob = null) {
       : [],
     image: imageName,
     imageFileName: imageName,
+    sampleImages: [...existingSamples],
   };
 
   const targetBackup = store.activeBackup || 'default';
@@ -512,6 +516,27 @@ export async function upsertGoods(payload, imageBlob = null) {
     }
   } else if (!imageName && oldImageName) {
     await deleteLocalImage(scopedImgKey(oldImageName));
+  }
+
+  // 保存多角度视觉样本图（供后续视频识别客户拿取自动算价建底库，最多保留 4 张）
+  if (Array.isArray(extraSampleBlobs) && extraSampleBlobs.length > 0) {
+    const kept = [...normalized.sampleImages];
+    for (let i = 0; i < extraSampleBlobs.length && kept.length < 4; i++) {
+      const sBlob = extraSampleBlobs[i];
+      if (!sBlob) continue;
+      const sampleName = `${id}_sample_${Date.now()}_${i + 1}.jpg`;
+      await setLocalImageCache(sampleName, sBlob);
+      kept.push(sampleName);
+      if (store.user && store.autoCloudSave && store.serverOnline) {
+        api.uploadImage(store.apiBase, getAuthCtx(), {
+          backupName: targetBackup,
+          goodsId: id,
+          file: sBlob,
+          filename: sampleName,
+        }).catch(() => {});
+      }
+    }
+    normalized.sampleImages = kept.slice(0, 4);
   }
 
   if (isEdit) {

@@ -34,10 +34,20 @@ import java.util.concurrent.Executors;
 @CapacitorPlugin(name = "LocalVision")
 public class LocalVisionPlugin extends Plugin {
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final ExecutorService vlmDownloadExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService vlmInferExecutor = Executors.newSingleThreadExecutor();
     private OnnxVisionEngine onnxEngine;
+    private LocalVlmEngine vlmEngine;
     private BarcodeScanner barcodeScanner;
     private ImageLabeler imageLabeler;
     private ObjectDetector objectDetector;
+
+    private synchronized LocalVlmEngine ensureVlmEngine() {
+        if (vlmEngine == null) {
+            vlmEngine = new LocalVlmEngine(getContext());
+        }
+        return vlmEngine;
+    }
 
     private synchronized void ensureClients() {
         if (onnxEngine == null) {
@@ -324,15 +334,129 @@ public class LocalVisionPlugin extends Plugin {
         });
     }
 
+    @PluginMethod
+    public void getVlmModelsStatus(PluginCall call) {
+        try {
+            call.resolve(ensureVlmEngine().getStatus());
+        } catch (Exception e) {
+            call.reject("读取离线大模型状态失败: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void downloadVlmModel(PluginCall call) {
+        String modelId = call.getString("modelId", "qwen3-vl-4b");
+        vlmDownloadExecutor.execute(() -> {
+            try {
+                LocalVlmEngine engine = ensureVlmEngine();
+                engine.downloadModel(modelId, (id, done, total, percent, currentFile, status) -> {
+                    JSObject ev = new JSObject();
+                    ev.put("modelId", id);
+                    ev.put("downloadedBytes", done);
+                    ev.put("totalBytes", total);
+                    ev.put("percent", percent);
+                    ev.put("currentFile", currentFile);
+                    ev.put("status", status);
+                    notifyListeners("vlmDownloadProgress", ev);
+                });
+                call.resolve(engine.getStatus());
+            } catch (InterruptedException ie) {
+                JSObject ev = new JSObject();
+                ev.put("modelId", modelId);
+                ev.put("status", "cancelled");
+                notifyListeners("vlmDownloadProgress", ev);
+                call.reject("已取消下载");
+            } catch (Exception e) {
+                JSObject ev = new JSObject();
+                ev.put("modelId", modelId);
+                ev.put("status", "error");
+                ev.put("error", e.getMessage());
+                notifyListeners("vlmDownloadProgress", ev);
+                call.reject("下载离线模型失败: " + e.getMessage());
+            }
+        });
+    }
+
+    @PluginMethod
+    public void cancelVlmDownload(PluginCall call) {
+        ensureVlmEngine().cancelDownload();
+        JSObject res = new JSObject();
+        res.put("ok", true);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void deleteVlmModel(PluginCall call) {
+        String modelId = call.getString("modelId", "");
+        vlmInferExecutor.execute(() -> {
+            try {
+                LocalVlmEngine engine = ensureVlmEngine();
+                engine.deleteModel(modelId);
+                call.resolve(engine.getStatus());
+            } catch (Exception e) {
+                call.reject("删除模型失败: " + e.getMessage());
+            }
+        });
+    }
+
+    @PluginMethod
+    public void releaseVlmModel(PluginCall call) {
+        vlmInferExecutor.execute(() -> {
+            ensureVlmEngine().releaseModel();
+            JSObject res = new JSObject();
+            res.put("ok", true);
+            call.resolve(res);
+        });
+    }
+
+    @PluginMethod
+    public void analyzeImageWithVlm(PluginCall call) {
+        String imageBase64 = call.getString("imageBase64", "");
+        String modelId = call.getString("modelId", "qwen3-vl-4b");
+        String prompt = call.getString("prompt", "");
+        int maxTokens = Math.min(3072, Math.max(512, call.getInt("maxTokens", 2048)));
+        if (imageBase64 == null || imageBase64.isEmpty()) {
+            call.reject("缺少 imageBase64 参数");
+            return;
+        }
+        vlmInferExecutor.execute(() -> {
+            Bitmap bitmap = null;
+            try {
+                long t0 = System.currentTimeMillis();
+                bitmap = decodeBase64Bitmap(imageBase64);
+                if (bitmap == null) {
+                    call.reject("无法解析图片数据");
+                    return;
+                }
+                String rawText = ensureVlmEngine().analyzeImage(modelId, bitmap, prompt, maxTokens);
+                long elapsedMs = System.currentTimeMillis() - t0;
+                JSObject res = new JSObject();
+                res.put("rawText", rawText);
+                res.put("modelId", modelId);
+                res.put("elapsedMs", elapsedMs);
+                call.resolve(res);
+            } catch (Exception e) {
+                call.reject("离线大模型识图失败: " + e.getMessage());
+            } finally {
+                if (bitmap != null && !bitmap.isRecycled()) {
+                    bitmap.recycle();
+                }
+            }
+        });
+    }
+
     @Override
     protected void handleOnDestroy() {
         super.handleOnDestroy();
         try {
             if (onnxEngine != null) onnxEngine.close();
+            if (vlmEngine != null) vlmEngine.releaseModel();
             if (barcodeScanner != null) barcodeScanner.close();
             if (imageLabeler != null) imageLabeler.close();
             if (objectDetector != null) objectDetector.close();
         } catch (Exception ignored) {}
         executor.shutdown();
+        vlmDownloadExecutor.shutdown();
+        vlmInferExecutor.shutdown();
     }
 }

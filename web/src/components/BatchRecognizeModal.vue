@@ -8,13 +8,21 @@
         </div>
         <div class="batch-header-actions">
           <button
+            type="button"
+            class="btn-sm"
+            @click="openVlmManager"
+            title="切换默认识别引擎或下载离线大模型"
+          >
+            {{ currentModeBadge }}
+          </button>
+          <button
             v-if="photoPreview && !recognizing"
             type="button"
             class="btn-sm btn-primary"
             :disabled="aiAnalyzing"
             @click="runAiWholeImageAnalysis"
           >
-            {{ aiAnalyzing ? 'AI精析中...' : '✨ AI精析' }}
+            {{ aiAnalyzing ? 'AI精析中...' : '✨ 在线AI' }}
           </button>
           <button type="button" class="icon-close-btn" @click="closeModal" title="关闭">
             <X :size="18" />
@@ -47,9 +55,31 @@
           <Camera :size="40" class="accent-icon" />
           <h3>拍一排货架或一堆商品，一次全部识别</h3>
           <p class="muted-sm">
-            内置 YOLO11n 货架检测 + PP-OCRv5 中文识别，自动框出每个商品、裁剪封面图并匹配对应分类。
-            建议单次拍 3–12 件，包装文字清晰识别率最高。
+            支持在线 AI 与手机本地离线大模型（Qwen3-VL 2B / 4B）自由切换，自动识别品名、分类、抠图并留存多角度样本图。
           </p>
+          <div class="vlm-mode-bar">
+            <button
+              type="button"
+              :class="['vlm-mode-pill', visionPrefs.defaultMode === 'online' && 'active']"
+              @click="setDefaultMode('online')"
+            >
+              在线 AI
+            </button>
+            <button
+              type="button"
+              :class="['vlm-mode-pill', visionPrefs.defaultMode === 'offline-vlm' && 'active']"
+              @click="setDefaultMode('offline-vlm')"
+            >
+              离线大模型{{ downloadedVlmShort ? `(${downloadedVlmShort})` : '' }}
+            </button>
+            <button
+              type="button"
+              :class="['vlm-mode-pill', visionPrefs.defaultMode === 'offline-fast' && 'active']"
+              @click="setDefaultMode('offline-fast')"
+            >
+              极速框选
+            </button>
+          </div>
           <div class="batch-pick-actions">
             <button type="button" class="btn btn-primary" @click="pickPhoto('camera')">
               <Camera :size="16" />
@@ -60,13 +90,16 @@
               <span>相册选图</span>
             </button>
           </div>
+          <button type="button" class="vlm-manage-link" @click="openVlmManager">
+            管理 / 下载离线大模型（Qwen3-VL 2B / 4B）
+          </button>
         </div>
 
         <!-- 识别加载中 -->
         <div v-if="recognizing" class="batch-loading-box">
           <div class="batch-spinner"></div>
-          <div class="batch-loading-title">正在离线框选并逐件识别商品...</div>
-          <p class="muted-sm">首次启动 ONNX 模型需加载约 2–4 秒，后续识别更快</p>
+          <div class="batch-loading-title">{{ recognizingText }}</div>
+          <p class="muted-sm">{{ recognizingSubtext }}</p>
         </div>
 
         <!-- 识别结果区：原图选框叠加 + 逐件编辑卡片 -->
@@ -97,7 +130,16 @@
                   :disabled="aiAnalyzing || !photoPreview"
                   @click="runAiWholeImageAnalysis"
                 >
-                  {{ aiAnalyzing ? 'AI精析中...' : '✨ AI整图精析' }}
+                  {{ aiAnalyzing ? '识别中...' : '✨ 在线AI' }}
+                </button>
+                <button
+                  v-if="hasAnyDownloadedVlm"
+                  type="button"
+                  class="btn-sm"
+                  :disabled="aiAnalyzing || !photoPreview"
+                  @click="runLocalVlmWholeImageAnalysis"
+                >
+                  离线大模型
                 </button>
                 <button type="button" class="btn-sm" @click="toggleSelectAll">
                   {{ allSelected ? '全不选' : '全选' }}
@@ -236,6 +278,26 @@
                   {{ cand }}
                 </button>
               </div>
+
+              <!-- 多角度视觉样本图（为后续视频识别拿取算价建底库） -->
+              <div class="sample-angles-row" @click.stop>
+                <div
+                  v-for="(sImg, si) in (item.sampleBase64List || [])"
+                  :key="si"
+                  class="sample-angle-thumb"
+                >
+                  <img :src="sImg" alt="多角度样本" />
+                  <button type="button" class="sample-angle-del" @click="removeSampleAngle(item, si)">×</button>
+                </div>
+                <button
+                  v-if="(item.sampleBase64List || []).length < 4"
+                  type="button"
+                  class="sample-angle-add"
+                  @click="triggerAddSampleAngle(item)"
+                >
+                  + 补拍多角度({{ (item.sampleBase64List || []).length }}/4)
+                </button>
+              </div>
             </div>
           </div>
         </template>
@@ -252,6 +314,96 @@
         >
           {{ saving ? `正在入库 (${savedProgress}/${selectedCount})...` : `一键加入对应分类（${selectedCount} 件）` }}
         </button>
+      </div>
+
+      <!-- 离线大模型下载与默认引擎设置弹窗 -->
+      <div v-if="vlmManagerOpen" class="exit-confirm-mask" @click.self="vlmManagerOpen = false">
+        <div class="vlm-manager-card">
+          <div class="crop-editor-header">
+            <span class="crop-editor-title">识别模式与离线大模型管理</span>
+            <button type="button" class="icon-btn" @click="vlmManagerOpen = false">
+              <X :size="18" />
+            </button>
+          </div>
+
+          <div class="vlm-section-label">拍照默认使用</div>
+          <div class="vlm-mode-bar" style="margin-bottom: 12px">
+            <button
+              type="button"
+              :class="['vlm-mode-pill', visionPrefs.defaultMode === 'online' && 'active']"
+              @click="setDefaultMode('online')"
+            >
+              在线 AI
+            </button>
+            <button
+              type="button"
+              :class="['vlm-mode-pill', visionPrefs.defaultMode === 'offline-vlm' && 'active']"
+              @click="setDefaultMode('offline-vlm')"
+            >
+              离线大模型
+            </button>
+            <button
+              type="button"
+              :class="['vlm-mode-pill', visionPrefs.defaultMode === 'offline-fast' && 'active']"
+              @click="setDefaultMode('offline-fast')"
+            >
+              极速框选
+            </button>
+          </div>
+
+          <div class="vlm-section-label">可选下载离线视觉大模型（魔搭国内高速源）</div>
+          <div v-if="!vlmStatus.nativeReady && isNativeApp" class="vlm-warn-tip">
+            当前 APK 尚未包含 MNN 离线大模型引擎，请先更新到 v2.2.0 以上 APK。
+          </div>
+
+          <div class="vlm-model-list">
+            <div v-for="m in vlmStatus.models" :key="m.id" class="vlm-model-item">
+              <div class="vlm-model-head">
+                <div class="vlm-model-name">
+                  <span>{{ m.name }}</span>
+                  <span v-if="m.recommendTag" class="vlm-rec-tag">{{ m.recommendTag }}</span>
+                </div>
+                <span :class="['vlm-status-pill', m.downloaded ? 'ok' : 'idle']">
+                  {{ m.downloaded ? `已下载 (${formatGb(m.diskBytes || m.approxBytes)})` : '未下载' }}
+                </span>
+              </div>
+              <div class="muted-sm" style="margin: 4px 0 8px">{{ m.subtitle }}</div>
+
+              <div v-if="vlmProgress.active && vlmProgress.modelId === m.id" class="vlm-prog-wrap">
+                <div class="vlm-prog-bar">
+                  <div class="vlm-prog-fill" :style="{ width: `${vlmProgress.percent}%` }"></div>
+                </div>
+                <div class="vlm-prog-text">
+                  <span>{{ vlmProgress.currentFile }} · {{ vlmProgress.percent }}%</span>
+                  <button type="button" class="btn-sm" @click="onCancelVlmDownload">取消</button>
+                </div>
+              </div>
+
+              <div v-else class="vlm-model-actions">
+                <template v-if="m.downloaded">
+                  <button
+                    type="button"
+                    :class="['btn-sm', visionPrefs.preferredVlmModel === m.id ? 'btn-primary' : '']"
+                    @click="selectPreferredVlm(m.id)"
+                  >
+                    {{ visionPrefs.preferredVlmModel === m.id ? '✓ 当前默认离线模型' : '设为离线默认' }}
+                  </button>
+                  <button type="button" class="btn-sm" @click="onDeleteVlmModel(m.id)">删除</button>
+                </template>
+                <template v-else>
+                  <button
+                    type="button"
+                    class="btn-sm btn-primary"
+                    :disabled="vlmProgress.active || !isNativeApp"
+                    @click="onDownloadVlmModel(m.id)"
+                  >
+                    下载模型（{{ formatGb(m.approxBytes) }}）
+                  </button>
+                </template>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
 
       <!-- 退出草稿二次确认弹窗 -->
@@ -316,6 +468,13 @@
       </div>
 
       <input
+        ref="sampleAngleInput"
+        type="file"
+        accept="image/*"
+        style="display: none"
+        @change="onSampleAnglePicked"
+      />
+      <input
         ref="singleCoverInput"
         type="file"
         accept="image/*"
@@ -364,6 +523,13 @@ import {
   formatSquareCover,
   computeBoxIoU,
   renderAnnotatedImage,
+  getVisionPrefs,
+  saveVisionPrefs,
+  getVlmModelsStatus,
+  downloadVlmModel,
+  cancelVlmDownload,
+  deleteVlmModel,
+  analyzeBatchWithLocalVlm,
 } from '../utils/localVision.js';
 
 const props = defineProps({
@@ -374,7 +540,28 @@ const emit = defineEmits(['close']);
 const cameraInput = ref(null);
 const galleryInput = ref(null);
 const singleCoverInput = ref(null);
+const sampleAngleInput = ref(null);
 const cropStageRef = ref(null);
+let sampleAngleTarget = null;
+
+const isNativeApp = Capacitor.isNativePlatform();
+const visionPrefs = ref(getVisionPrefs());
+const vlmManagerOpen = ref(false);
+const vlmStatus = ref({
+  nativeReady: false,
+  downloading: false,
+  activeDownloadModelId: '',
+  loadedModelId: '',
+  models: [],
+});
+const vlmProgress = ref({
+  active: false,
+  modelId: '',
+  percent: 0,
+  currentFile: '',
+});
+const recognizingText = ref('正在识别商品...');
+const recognizingSubtext = ref('首次启动模型需加载约 2–4 秒，后续识别更快');
 
 const cropEditor = ref({
   open: false,
@@ -407,8 +594,24 @@ const apkDownloadUrl = computed(() => {
 
 const selectedCount = computed(() => items.value.filter((i) => i.selected).length);
 const allSelected = computed(() => items.value.length > 0 && selectedCount.value === items.value.length);
+const hasAnyDownloadedVlm = computed(() => (vlmStatus.value.models || []).some((m) => m.downloaded));
+const downloadedVlmShort = computed(() => {
+  const list = vlmStatus.value.models || [];
+  const pref = list.find((m) => m.id === visionPrefs.value.preferredVlmModel && m.downloaded);
+  if (pref) return pref.id === 'qwen3-vl-4b' ? '4B' : '2B';
+  const any = list.find((m) => m.downloaded);
+  if (any) return any.id === 'qwen3-vl-4b' ? '4B' : '2B';
+  return '';
+});
+const currentModeBadge = computed(() => {
+  if (visionPrefs.value.defaultMode === 'offline-vlm') {
+    return `离线${downloadedVlmShort.value || '大模型'}`;
+  }
+  if (visionPrefs.value.defaultMode === 'offline-fast') return '极速框选';
+  return '在线AI';
+});
 const detectorModeLabel = computed(() => {
-  if (aiModelUsed.value) return `在线AI精析 · ${aiModelUsed.value}`;
+  if (aiModelUsed.value) return aiModelUsed.value;
   if (fallbackWholeImage.value || detectorMode.value === 'whole-image') return '整图兜底';
   if (detectorMode.value === 'multi-fusion') return '多模型融合检测';
   if (detectorMode.value === 'yolo11n-general') return '通用多物体检测';
@@ -493,6 +696,7 @@ onMounted(() => {
       })
       .catch(() => {});
   }
+  refreshVlmStatus();
 });
 
 onBeforeUnmount(() => {
@@ -646,8 +850,102 @@ async function onFilePicked(e) {
   await processImageBlob(file);
 }
 
+async function refreshVlmStatus() {
+  try {
+    const st = await getVlmModelsStatus();
+    if (st) vlmStatus.value = st;
+  } catch {}
+}
+
+async function openVlmManager() {
+  vlmManagerOpen.value = true;
+  await refreshVlmStatus();
+}
+
+function formatGb(bytes) {
+  const n = Number(bytes) || 0;
+  if (n <= 0) return '0 GB';
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function setDefaultMode(mode) {
+  visionPrefs.value = saveVisionPrefs({ defaultMode: mode });
+  if (mode === 'offline-vlm' && !hasAnyDownloadedVlm.value) {
+    showToast('已切换默认离线大模型，请先下载 2B 或 4B 模型包', 'info', 3000);
+    openVlmManager();
+  }
+}
+
+function selectPreferredVlm(modelId) {
+  visionPrefs.value = saveVisionPrefs({ preferredVlmModel: modelId, defaultMode: 'offline-vlm' });
+  showToast(`已设为默认离线模型：${modelId === 'qwen3-vl-4b' ? 'Qwen3-VL-4B' : 'Qwen3-VL-2B'}`, 'success');
+}
+
+async function onDownloadVlmModel(modelId) {
+  if (vlmProgress.value.active) return;
+  vlmProgress.value = { active: true, modelId, percent: 0, currentFile: '正在连接魔搭下载源...' };
+  try {
+    const st = await downloadVlmModel(modelId, (ev) => {
+      if (ev?.status === 'completed' || ev?.status === 'cancelled' || ev?.status === 'error') {
+        vlmProgress.value.active = false;
+      } else {
+        vlmProgress.value = {
+          active: true,
+          modelId: ev?.modelId || modelId,
+          percent: Number(ev?.percent || 0),
+          currentFile: ev?.currentFile || '下载中...',
+        };
+      }
+    });
+    if (st) vlmStatus.value = st;
+    visionPrefs.value = saveVisionPrefs({ preferredVlmModel: modelId, defaultMode: 'offline-vlm' });
+    showToast('离线视觉大模型下载完成，已设为默认识别引擎', 'success', 3200);
+  } catch (err) {
+    showToast(err?.message || '下载未完成', 'info', 3000);
+  } finally {
+    vlmProgress.value.active = false;
+    await refreshVlmStatus();
+  }
+}
+
+async function onCancelVlmDownload() {
+  try {
+    await cancelVlmDownload();
+  } catch {}
+  vlmProgress.value.active = false;
+}
+
+async function onDeleteVlmModel(modelId) {
+  try {
+    const st = await deleteVlmModel(modelId);
+    if (st) vlmStatus.value = st;
+    showToast('已删除离线模型并释放存储空间', 'success');
+  } catch (err) {
+    showToast(err?.message || '删除失败', 'error');
+  }
+}
+
+function getReadyVlmModelId() {
+  const list = vlmStatus.value.models || [];
+  const pref = list.find((m) => m.id === visionPrefs.value.preferredVlmModel && m.downloaded);
+  if (pref) return pref.id;
+  const any = list.find((m) => m.downloaded);
+  return any ? any.id : '';
+}
+
+async function blobToDataUrl(fileOrBlob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('读取图片失败'));
+    reader.readAsDataURL(fileOrBlob);
+  });
+}
+
 async function processImageBlob(fileOrBlob) {
   recognizing.value = true;
+  recognizingText.value = '正在识别商品...';
+  recognizingSubtext.value = '请稍候，正在分析画面中的商品';
   errorMsg.value = '';
   isOldApkError.value = false;
   items.value = [];
@@ -656,26 +954,63 @@ async function processImageBlob(fileOrBlob) {
   aiScene.value = '';
   aiModelUsed.value = '';
   await clearBatchDraft();
+  await refreshVlmStatus();
+
   try {
     photoPreview.value = URL.createObjectURL(fileOrBlob);
   } catch {}
-  if (!isLocalVisionSupported()) {
+
+  const mode = visionPrefs.value.defaultMode || 'online';
+
+  if (!isLocalVisionSupported() || mode === 'online') {
     try {
-      const reader = new FileReader();
-      const dataUrl = await new Promise((resolve, reject) => {
-        reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(new Error('读取图片失败'));
-        reader.readAsDataURL(fileOrBlob);
-      });
+      const dataUrl = await blobToDataUrl(fileOrBlob);
       photoPreview.value = await compressDataUrl(dataUrl, 1600, 0.86);
-      recognizing.value = false;
-      await runAiWholeImageAnalysis();
+      if (store.token && navigator.onLine !== false) {
+        recognizing.value = false;
+        await runAiWholeImageAnalysis();
+        return;
+      }
+      const readyVlm = getReadyVlmModelId();
+      if (readyVlm) {
+        recognizing.value = false;
+        showToast('当前离线，已自动切换本地离线大模型识别', 'info', 2600);
+        await runLocalVlmWholeImageAnalysis(readyVlm);
+        return;
+      }
+      if (!isLocalVisionSupported()) {
+        recognizing.value = false;
+        showToast('请先登录并联网使用在线 AI', 'info');
+        return;
+      }
     } catch (err) {
       errorMsg.value = `图片读取失败：${err?.message || err}`;
       recognizing.value = false;
+      return;
     }
-    return;
   }
+
+  if (mode === 'offline-vlm') {
+    const readyVlm = getReadyVlmModelId();
+    if (readyVlm) {
+      try {
+        const dataUrl = await blobToDataUrl(fileOrBlob);
+        photoPreview.value = await compressDataUrl(dataUrl, 1400, 0.88);
+        recognizing.value = false;
+        await runLocalVlmWholeImageAnalysis(readyVlm);
+        return;
+      } catch (err) {
+        errorMsg.value = `离线大模型识别失败：${err?.message || err}`;
+        recognizing.value = false;
+        return;
+      }
+    } else {
+      showToast('尚未下载离线大模型，先用极速框选识别（点右上角可下载 2B/4B）', 'info', 3600);
+    }
+  }
+
+  recognizingText.value = '正在离线框选并逐件识别商品...';
+  recognizingSubtext.value = '极速本地模型约 0.5–2 秒完成';
   try {
     const res = await recognizeAllGoodsLocally(fileOrBlob, {
       storeCategories: store.categories,
@@ -694,7 +1029,7 @@ async function processImageBlob(fileOrBlob) {
           const fresh = await cropImageByBox(photoPreview.value, origBox, 0.14, 600, true);
           if (fresh) cover = fresh;
         }
-        return { ...it, originalBox: origBox, cropBase64: cover };
+        return { ...it, originalBox: origBox, cropBase64: cover, sampleBase64List: [] };
       })
     );
     items.value = enhancedItems;
@@ -712,13 +1047,120 @@ async function processImageBlob(fileOrBlob) {
     const msg = String(err?.message || err || '多商品识别失败');
     if (/not implemented|unimplemented/i.test(msg)) {
       isOldApkError.value = true;
-      errorMsg.value = '当前手机里还是旧版 APK，尚未内置 YOLO11n + PP-OCRv5 多商品离线模型，请下载安装新版 APK（约 79.5 MB）后再试。';
+      errorMsg.value = '当前手机里还是旧版 APK，请下载安装新版 APK 后再试。';
     } else {
       errorMsg.value = `多商品识别失败：${msg}`;
     }
     photoPreview.value = '';
     showToast(errorMsg.value, 'error', 4000);
   } finally {
+    recognizing.value = false;
+  }
+}
+
+async function applyVisionItems(data, prevLocalItems = []) {
+  aiScene.value = data.scene || '';
+  aiModelUsed.value = data.model || 'AI识别';
+  fallbackWholeImage.value = false;
+
+  const aiItems = Array.isArray(data.items) ? data.items : [];
+  if (aiItems.length === 0) {
+    showToast('AI 整图分析未发现待上架商品，已保留当前结果', 'info', 3000);
+    return 0;
+  }
+
+  const seenNames = new Map();
+  const mapped = [];
+  for (let i = 0; i < aiItems.length; i++) {
+    const it = aiItems[i];
+    const name = String(it.name || '').trim();
+    const rawCat = String(it.category || '').trim();
+    const matchedCat = store.categories.find((c) => c === rawCat) || '';
+    const suggestedCat = matchedCat ? '' : rawCat;
+
+    let bestLocal = null;
+    let bestIoU = 0.3;
+    for (const loc of prevLocalItems) {
+      const sc = computeBoxIoU(it.box, loc.box);
+      if (sc > bestIoU) {
+        bestIoU = sc;
+        bestLocal = loc;
+      }
+    }
+    const finalBox = it.box;
+    const cropBase64 = await cropImageByBox(photoPreview.value, finalBox, 0.14, 600, true);
+    const barcode = bestLocal?.barcode || '';
+
+    const normName = name.toLowerCase().replace(/\s+/g, '');
+    let duplicate = null;
+    if (normName.length >= 2) {
+      const inStore = store.goodsList.find(
+        (g) => String(g.name || '').toLowerCase().replace(/\s+/g, '') === normName
+      );
+      if (inStore) {
+        duplicate = { reason: '同品名', goods: inStore };
+      } else if (seenNames.has(normName)) {
+        duplicate = { reason: '同图重复', goods: { name: `#${seenNames.get(normName)}` } };
+      } else {
+        seenNames.set(normName, i + 1);
+      }
+    }
+
+    const rawAttrs = Array.isArray(it.attrs) ? it.attrs : (Array.isArray(it.specs) ? it.specs : []);
+    mapped.push({
+      index: i + 1,
+      confidence: Number(it.confidence) || 0.92,
+      box: finalBox,
+      originalBox: finalBox ? { ...finalBox } : null,
+      cropBase64,
+      sampleBase64List: [],
+      name,
+      candidates: [name],
+      category: matchedCat,
+      suggestedCategory: suggestedCat,
+      categorySource: matchedCat ? 'ai-exact' : 'ai-suggest',
+      barcode,
+      attrs: rawAttrs
+        .filter((s) => s && (s.key || s.value))
+        .map((s) => ({ key: String(s.key || '').trim(), value: String(s.value || '').trim() })),
+      price: '',
+      purchasePrice: '',
+      selected: !duplicate && Boolean(name),
+      duplicate,
+      rawLineCount: 1,
+    });
+  }
+  items.value = mapped;
+  activeIndex.value = mapped[0]?.index || 0;
+  flushSaveDraft();
+  return mapped.length;
+}
+
+async function runLocalVlmWholeImageAnalysis(explicitModelId = '') {
+  if (!photoPreview.value || aiAnalyzing.value) return;
+  const targetModel = explicitModelId || getReadyVlmModelId();
+  if (!targetModel) {
+    showToast('请先在模型管理中下载 Qwen3-VL 离线大模型', 'info', 3000);
+    openVlmManager();
+    return;
+  }
+  aiAnalyzing.value = true;
+  recognizing.value = items.value.length === 0;
+  recognizingText.value = `正在使用离线 ${targetModel === 'qwen3-vl-4b' ? 'Qwen3-VL-4B' : 'Qwen3-VL-2B'} 识别...`;
+  recognizingSubtext.value = '完全断网在手机本地推理，首次加载约需 5–15 秒';
+  try {
+    const prevLocalItems = [...items.value];
+    const compressed = await compressDataUrl(photoPreview.value, 1024, 0.86);
+    const data = await analyzeBatchWithLocalVlm(compressed, store.categories, targetModel);
+    const cnt = await applyVisionItems(data, prevLocalItems);
+    if (cnt > 0) {
+      const sec = data.elapsedMs ? `（${(data.elapsedMs / 1000).toFixed(1)}s）` : '';
+      showToast(`${data.model} 识别完成：${cnt} 件商品${sec}`, 'success');
+    }
+  } catch (err) {
+    showToast(err?.message || '离线大模型识别失败', 'error', 3600);
+  } finally {
+    aiAnalyzing.value = false;
     recognizing.value = false;
   }
 }
@@ -739,80 +1181,13 @@ async function runAiWholeImageAnalysis() {
       { imageBase64: compressed, existingCategories: store.categories }
     );
     const data = resp?.data || {};
-    aiScene.value = data.scene || '';
-    aiModelUsed.value = data.model || 'Qwen3.8-Flash';
-    fallbackWholeImage.value = false;
-
-    const aiItems = Array.isArray(data.items) ? data.items : [];
-    if (aiItems.length === 0) {
-      showToast('AI 整图分析未发现待上架商品，已保留本地识别结果', 'info', 3000);
-      return;
+    data.model = data.model ? `在线AI · ${data.model}` : '在线AI · Qwen3.8-Flash';
+    const cnt = await applyVisionItems(data, prevLocalItems);
+    if (cnt > 0) {
+      showToast(`在线 AI 精析完成：识别出 ${cnt} 件商品`, 'success');
     }
-
-    const seenNames = new Map();
-    const mapped = [];
-    for (let i = 0; i < aiItems.length; i++) {
-      const it = aiItems[i];
-      const name = String(it.name || '').trim();
-      const rawCat = String(it.category || '').trim();
-      const matchedCat = store.categories.find((c) => c === rawCat) || '';
-      const suggestedCat = matchedCat ? '' : rawCat;
-
-      // 优先采用 Qwen3.8 的精准 bbox_2d 坐标裁剪，若与本地框重合度高则继承本地条码
-      let bestLocal = null;
-      let bestIoU = 0.3;
-      for (const loc of prevLocalItems) {
-        const sc = computeBoxIoU(it.box, loc.box);
-        if (sc > bestIoU) {
-          bestIoU = sc;
-          bestLocal = loc;
-        }
-      }
-      const finalBox = it.box;
-      const cropBase64 = await cropImageByBox(photoPreview.value, finalBox, 0.14, 600, true);
-      const barcode = bestLocal?.barcode || '';
-
-      const normName = name.toLowerCase().replace(/\s+/g, '');
-      let duplicate = null;
-      if (normName.length >= 2) {
-        const inStore = store.goodsList.find(
-          (g) => String(g.name || '').toLowerCase().replace(/\s+/g, '') === normName
-        );
-        if (inStore) {
-          duplicate = { reason: '同品名', goods: inStore };
-        } else if (seenNames.has(normName)) {
-          duplicate = { reason: '同图重复', goods: { name: `#${seenNames.get(normName)}` } };
-        } else {
-          seenNames.set(normName, i + 1);
-        }
-      }
-
-      mapped.push({
-        index: i + 1,
-        confidence: Number(it.confidence) || 0.92,
-        box: finalBox,
-        originalBox: finalBox ? { ...finalBox } : null,
-        cropBase64,
-        name,
-        candidates: [name],
-        category: matchedCat,
-        suggestedCategory: suggestedCat,
-        categorySource: matchedCat ? 'ai-exact' : 'ai-suggest',
-        barcode,
-        attrs: Array.isArray(it.attrs) ? it.attrs : [],
-        price: '',
-        purchasePrice: '',
-        selected: !duplicate && Boolean(name),
-        duplicate,
-        rawLineCount: 1,
-      });
-    }
-    items.value = mapped;
-    activeIndex.value = mapped[0]?.index || 0;
-    flushSaveDraft();
-    showToast(`AI 整图精析完成：识别出 ${mapped.length} 件商品`, 'success');
   } catch (err) {
-    showToast(err?.message || '在线 AI 整图精析暂不可用，已保留本地离线结果', 'error', 3600);
+    showToast(err?.message || '在线 AI 整图精析暂不可用，已保留当前结果', 'error', 3600);
   } finally {
     aiAnalyzing.value = false;
   }
@@ -1036,6 +1411,38 @@ async function applyAllSuggestedCategories() {
   showToast(`已新建 ${toCreate.length} 个分类并应用到 ${count} 件商品`, 'success');
 }
 
+function triggerAddSampleAngle(item) {
+  sampleAngleTarget = item;
+  sampleAngleInput.value?.click();
+}
+
+async function onSampleAnglePicked(e) {
+  const file = e.target.files?.[0];
+  e.target.value = '';
+  if (!file || !sampleAngleTarget) return;
+  try {
+    const raw = await blobToDataUrl(file);
+    const formatted = await formatSquareCover(raw, 600);
+    if (!Array.isArray(sampleAngleTarget.sampleBase64List)) {
+      sampleAngleTarget.sampleBase64List = [];
+    }
+    if (sampleAngleTarget.sampleBase64List.length < 4) {
+      sampleAngleTarget.sampleBase64List.push(formatted || raw);
+      flushSaveDraft();
+    }
+  } catch {
+    showToast('读取多角度样本图失败', 'error');
+  } finally {
+    sampleAngleTarget = null;
+  }
+}
+
+function removeSampleAngle(item, idx) {
+  if (!Array.isArray(item.sampleBase64List)) return;
+  item.sampleBase64List.splice(idx, 1);
+  flushSaveDraft();
+}
+
 async function saveSelectedItems() {
   const chosen = items.value.filter((i) => i.selected);
   if (chosen.length === 0) return;
@@ -1058,6 +1465,9 @@ async function saveSelectedItems() {
         await saveCategoriesList([...store.categories, cat]);
       }
       const cropBlob = it.cropBase64 ? dataUrlToBlob(it.cropBase64) : null;
+      const sampleBlobs = Array.isArray(it.sampleBase64List)
+        ? it.sampleBase64List.map((s) => (s ? dataUrlToBlob(s) : null)).filter(Boolean)
+        : [];
       await upsertGoods(
         {
           name: String(it.name || '').trim(),
@@ -1068,7 +1478,8 @@ async function saveSelectedItems() {
           category: cat,
           customAttrs: Array.isArray(it.attrs) ? it.attrs : [],
         },
-        cropBlob
+        cropBlob,
+        sampleBlobs
       );
       savedProgress.value += 1;
     }
@@ -1083,3 +1494,173 @@ async function saveSelectedItems() {
   }
 }
 </script>
+
+<style scoped>
+.vlm-mode-bar {
+  display: inline-flex;
+  gap: 6px;
+  background: rgba(15, 23, 42, 0.06);
+  padding: 4px;
+  border-radius: 10px;
+  margin: 10px 0 14px;
+}
+.vlm-mode-pill {
+  border: none;
+  background: transparent;
+  padding: 6px 12px;
+  border-radius: 7px;
+  font-size: 13px;
+  color: #475569;
+  cursor: pointer;
+}
+.vlm-mode-pill.active {
+  background: #2563eb;
+  color: #fff;
+  font-weight: 600;
+}
+.vlm-manage-link {
+  margin-top: 12px;
+  background: transparent;
+  border: none;
+  color: #2563eb;
+  font-size: 13px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.vlm-manager-card {
+  background: #fff;
+  border-radius: 16px;
+  width: min(92vw, 440px);
+  max-height: 85vh;
+  overflow-y: auto;
+  padding: 16px;
+  box-shadow: 0 20px 45px rgba(15, 23, 42, 0.25);
+}
+.vlm-section-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #334155;
+  margin-bottom: 6px;
+}
+.vlm-warn-tip {
+  background: #fef3c7;
+  color: #92400e;
+  font-size: 12px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  margin-bottom: 10px;
+}
+.vlm-model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.vlm-model-item {
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  padding: 12px;
+}
+.vlm-model-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.vlm-model-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  font-size: 14px;
+}
+.vlm-rec-tag {
+  background: #dbeafe;
+  color: #1d4ed8;
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 999px;
+}
+.vlm-status-pill {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+.vlm-status-pill.ok {
+  background: #dcfce7;
+  color: #15803d;
+}
+.vlm-status-pill.idle {
+  background: #f1f5f9;
+  color: #64748b;
+}
+.vlm-model-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.vlm-prog-wrap {
+  margin-top: 6px;
+}
+.vlm-prog-bar {
+  height: 7px;
+  background: #e2e8f0;
+  border-radius: 999px;
+  overflow: hidden;
+  margin-bottom: 6px;
+}
+.vlm-prog-fill {
+  height: 100%;
+  background: #2563eb;
+  transition: width 0.2s ease;
+}
+.vlm-prog-text {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  color: #475569;
+}
+.sample-angles-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+.sample-angle-thumb {
+  position: relative;
+  width: 44px;
+  height: 44px;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid #e2e8f0;
+}
+.sample-angle-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.sample-angle-del {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 16px;
+  height: 16px;
+  border: none;
+  background: rgba(15, 23, 42, 0.7);
+  color: #fff;
+  font-size: 11px;
+  line-height: 16px;
+  padding: 0;
+  cursor: pointer;
+}
+.sample-angle-add {
+  border: 1px dashed #94a3b8;
+  background: #f8fafc;
+  color: #475569;
+  font-size: 12px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+</style>

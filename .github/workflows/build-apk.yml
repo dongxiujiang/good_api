@@ -54,10 +54,31 @@ jobs:
           fi
           ls -lh "$MODEL_DIR"
 
-      - name: Accept Android SDK licenses
+      - name: Download MNN 3.6.2 Android LLM runtime & headers
+        run: |
+          MNN_VER="3.6.2"
+          JNI_DIR="web/android/app/src/main/jniLibs/arm64-v8a"
+          INC_DIR="web/android/app/src/main/cpp/mnn_include"
+          mkdir -p "$JNI_DIR" "$INC_DIR" /tmp/mnn_dl
+          curl -fSL --retry 3 -o /tmp/mnn_dl/mnn_android.zip \
+            "https://github.com/alibaba/MNN/releases/download/${MNN_VER}/mnn_${MNN_VER}_android_armv7_armv8_cpu_opencl_vulkan.zip"
+          unzip -q -o /tmp/mnn_dl/mnn_android.zip -d /tmp/mnn_dl/extracted
+          cp /tmp/mnn_dl/extracted/mnn_${MNN_VER}_android_armv7_armv8_cpu_opencl_vulkan/arm64-v8a/*.so "$JNI_DIR/"
+          curl -fSL --retry 3 -o /tmp/mnn_dl/mnn_src.tar.gz \
+            "https://github.com/alibaba/MNN/archive/refs/tags/${MNN_VER}.tar.gz"
+          tar -xzf /tmp/mnn_dl/mnn_src.tar.gz -C /tmp/mnn_dl \
+            "MNN-${MNN_VER}/include/MNN" \
+            "MNN-${MNN_VER}/transformers/llm/engine/include/llm"
+          cp -r "/tmp/mnn_dl/MNN-${MNN_VER}/include/MNN" "$INC_DIR/"
+          cp -r "/tmp/mnn_dl/MNN-${MNN_VER}/transformers/llm/engine/include/llm" "$INC_DIR/"
+          rm -rf /tmp/mnn_dl
+          ls -lh "$JNI_DIR" "$INC_DIR"
+
+      - name: Accept Android SDK licenses & ensure CMake/NDK
         run: |
           if [ -n "${ANDROID_HOME:-}" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
             yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "cmake;3.22.1" > /dev/null 2>&1 || true
           fi
 
       - name: Build Android APK (Release if keystore configured, else Debug)

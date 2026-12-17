@@ -819,3 +819,223 @@ export async function renderAnnotatedImage(dataUrl, items = [], maxSide = 1280, 
     img.src = dataUrl;
   });
 }
+
+// =========================
+// 离线视觉大模型（MNN-LLM: Qwen3-VL-2B / 4B）与默认模式偏好
+// =========================
+const VISION_PREFS_KEY = 'dongxiu_vision_prefs_v1';
+
+export function getVisionPrefs() {
+  const fallback = { defaultMode: 'online', preferredVlmModel: 'qwen3-vl-4b' };
+  try {
+    const raw = localStorage.getItem(VISION_PREFS_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    const mode = ['online', 'offline-vlm', 'offline-fast'].includes(parsed?.defaultMode)
+      ? parsed.defaultMode
+      : fallback.defaultMode;
+    const model = ['qwen3-vl-2b', 'qwen3-vl-4b'].includes(parsed?.preferredVlmModel)
+      ? parsed.preferredVlmModel
+      : fallback.preferredVlmModel;
+    return { defaultMode: mode, preferredVlmModel: model };
+  } catch {
+    return fallback;
+  }
+}
+
+export function saveVisionPrefs(patch = {}) {
+  const next = { ...getVisionPrefs(), ...patch };
+  try {
+    localStorage.setItem(VISION_PREFS_KEY, JSON.stringify(next));
+  } catch {}
+  return next;
+}
+
+export async function getVlmModelsStatus() {
+  if (!Capacitor.isNativePlatform()) {
+    return {
+      nativeReady: false,
+      downloading: false,
+      activeDownloadModelId: '',
+      loadedModelId: '',
+      models: [
+        {
+          id: 'qwen3-vl-2b',
+          name: 'Qwen3-VL-2B（轻量版）',
+          subtitle: '约 1.5 GB · 8GB 内存手机流畅运行，出结果更快',
+          recommendTag: '轻量快',
+          approxBytes: 1480 * 1024 * 1024,
+          downloaded: false,
+          diskBytes: 0,
+        },
+        {
+          id: 'qwen3-vl-4b',
+          name: 'Qwen3-VL-4B（旗舰版）',
+          subtitle: '约 3.0 GB · 12GB+ 旗舰机推荐，中文包装与复杂货架最接近在线 AI',
+          recommendTag: '小米15推荐',
+          approxBytes: 2960 * 1024 * 1024,
+          downloaded: false,
+          diskBytes: 0,
+        },
+      ],
+    };
+  }
+  return await LocalVision.getVlmModelsStatus();
+}
+
+export async function downloadVlmModel(modelId, onProgress) {
+  if (!Capacitor.isNativePlatform()) {
+    throw new Error('仅安卓客户端支持下载离线大模型');
+  }
+  let handle = null;
+  if (typeof onProgress === 'function' && typeof LocalVision.addListener === 'function') {
+    handle = await LocalVision.addListener('vlmDownloadProgress', (ev) => {
+      try { onProgress(ev); } catch {}
+    });
+  }
+  try {
+    return await LocalVision.downloadVlmModel({ modelId });
+  } finally {
+    try { await handle?.remove?.(); } catch {}
+  }
+}
+
+export async function cancelVlmDownload() {
+  if (!Capacitor.isNativePlatform()) return;
+  await LocalVision.cancelVlmDownload();
+}
+
+export async function deleteVlmModel(modelId) {
+  if (!Capacitor.isNativePlatform()) return null;
+  return await LocalVision.deleteVlmModel({ modelId });
+}
+
+export async function releaseVlmModel() {
+  if (!Capacitor.isNativePlatform()) return;
+  try { await LocalVision.releaseVlmModel(); } catch {}
+}
+
+function parseVlmJsonWithRescue(rawText) {
+  const cleaned = String(rawText || '')
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  const s = cleaned.indexOf('{');
+  const e = cleaned.lastIndexOf('}');
+  if (s >= 0 && e > s) {
+    try {
+      return JSON.parse(cleaned.slice(s, e + 1));
+    } catch {}
+  }
+  if (s < 0) return null;
+  const body = cleaned.slice(s);
+  const sceneMatch = body.match(/"scene"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+  const scene = sceneMatch ? sceneMatch[1].replace(/\\"/g, '"') : '';
+  const itemsIdx = body.indexOf('"items"');
+  if (itemsIdx < 0) return null;
+  const arrStart = body.indexOf('[', itemsIdx);
+  if (arrStart < 0) return null;
+
+  const rescued = [];
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  let objStart = -1;
+  for (let i = arrStart + 1; i < body.length; i++) {
+    const ch = body[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') inStr = true;
+    else if (ch === '{') {
+      if (depth === 0) objStart = i;
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0 && objStart >= 0) {
+        try {
+          const parsed = JSON.parse(body.slice(objStart, i + 1));
+          if (parsed && typeof parsed === 'object' && parsed.name) rescued.push(parsed);
+        } catch {}
+        objStart = -1;
+      }
+    } else if (ch === ']' && depth === 0) break;
+  }
+  return rescued.length > 0 ? { scene, items: rescued } : null;
+}
+
+const VLM_DISTRACTOR_RE = /^(笔记本电脑|笔记本|台式电脑|电脑|显示器|电脑屏幕|屏幕|键盘|鼠标|插线板|排插|电源适配器|充电线|数据线|桌子|椅子|办公桌|书桌|货架|人体|手臂|手指)$/;
+
+export async function analyzeBatchWithLocalVlm(imageDataUrl, existingCategories = [], modelId = 'qwen3-vl-4b') {
+  if (!Capacitor.isNativePlatform()) {
+    throw new Error('离线视觉大模型仅在安卓客户端可用');
+  }
+  const catHint = existingCategories.length > 0
+    ? `店铺现有分类：[${existingCategories.slice(0, 40).join('、')}]，匹配时优先使用；不匹配则给2-4字常见零售分类。`
+    : '请为每个商品给出2-4字常见零售分类（如饮料、零食、日用百货、文具办公、粮油调味、母婴用品等）。';
+
+  const prompt = `你是零售门店商品建档专家。请识别图中所有【待上架的实体零售商品】，严格排除笔记本电脑、显示器、键盘、鼠标、桌面、货架、手和人体等非商品。
+${catHint}
+要求：
+1. name 必须是清晰规范的中文商品名（品牌+品名+关键口味/规格，如“农夫山泉天然水550ml”），不要输出促销语或净含量字样。
+2. 同款重复摆放的商品只输出最清晰正面的 1 条（不要重复列出同款），单图最多输出 25 种不同商品。
+3. 每个商品必须返回 bbox_2d: [ymin, xmin, ymax, xmax]（0-1000 整数坐标）。
+4. 只返回严格 JSON，不要任何解释文字或 markdown：
+{"scene":"一句话描述画面","items":[{"name":"商品名","category":"分类","specs":[{"key":"规格","value":"550ml"}],"bbox_2d":[100,200,500,450],"confidence":0.95}]}`;
+
+  const rawRes = await LocalVision.analyzeImageWithVlm({
+    imageBase64: imageDataUrl,
+    modelId,
+    prompt,
+    maxTokens: 2048,
+  });
+
+  const parsed = parseVlmJsonWithRescue(rawRes?.rawText || '');
+  if (!parsed || !Array.isArray(parsed.items)) {
+    throw new Error('离线大模型未能返回有效商品清单，请靠近重拍或切换在线 AI');
+  }
+
+  const seen = new Set();
+  const items = [];
+  for (const it of parsed.items) {
+    const name = String(it?.name || '').trim();
+    if (!name || VLM_DISTRACTOR_RE.test(name)) continue;
+    const normKey = name.toLowerCase().replace(/\s+/g, '');
+    if (seen.has(normKey)) continue;
+    seen.add(normKey);
+
+    let box = { x: 0.08, y: 0.08, w: 0.84, h: 0.84 };
+    const b = Array.isArray(it?.bbox_2d) ? it.bbox_2d.map(Number) : null;
+    if (b && b.length === 4 && b.every((n) => Number.isFinite(n))) {
+      const y1 = Math.max(0, Math.min(1000, b[0])) / 1000;
+      const x1 = Math.max(0, Math.min(1000, b[1])) / 1000;
+      const y2 = Math.max(0, Math.min(1000, b[2])) / 1000;
+      const x2 = Math.max(0, Math.min(1000, b[3])) / 1000;
+      const bw = x2 - x1;
+      const bh = y2 - y1;
+      if (bw > 0.015 && bh > 0.015) {
+        box = { x: x1, y: y1, w: bw, h: bh };
+      }
+    }
+
+    items.push({
+      name,
+      category: String(it?.category || '').trim(),
+      specs: Array.isArray(it?.specs) ? it.specs : [],
+      box,
+      confidence: Number(it?.confidence) || 0.9,
+    });
+  }
+
+  return {
+    scene: String(parsed.scene || '').trim(),
+    model: modelId === 'qwen3-vl-2b' ? '离线 Qwen3-VL-2B' : '离线 Qwen3-VL-4B',
+    elapsedMs: Number(rawRes?.elapsedMs || 0),
+    items,
+  };
+}
+

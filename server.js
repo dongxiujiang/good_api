@@ -1041,6 +1041,9 @@ app.get('/api/public/store/:shareCode', (req, res) => {
       updatedAt = data.serverReceivedTime || '';
       goodsList = (Array.isArray(data.goodsList) ? data.goodsList : []).map((g) => {
         const img = sanitizeName(g.image || g.imageFileName || '');
+        const sampleImages = Array.isArray(g.sampleImages)
+          ? g.sampleImages.map((s) => sanitizeName(s)).filter(Boolean).slice(0, 4)
+          : [];
         return {
           id: String(g.id || ''),
           name: String(g.name || '未命名'),
@@ -1050,6 +1053,7 @@ app.get('/api/public/store/:shareCode', (req, res) => {
           stock: g.stock ?? '',
           customAttrs: Array.isArray(g.customAttrs) ? g.customAttrs : [],
           image: img,
+          sampleImages,
         };
       });
     }
@@ -1182,7 +1186,8 @@ app.get('/api/download', requireAuth, (req, res) => {
     const data = JSON.parse(fs.readFileSync(jsonPath, 'utf-8'));
     const normalizedGoods = (data.goodsList || []).map((g) => {
       const img = g.image || g.imageFileName || '';
-      return { ...g, image: img, imageFileName: img };
+      const sampleImages = Array.isArray(g.sampleImages) ? g.sampleImages.filter(Boolean).slice(0, 4) : [];
+      return { ...g, image: img, imageFileName: img, sampleImages };
     });
     res.json({
       code: 0,
