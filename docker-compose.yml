@@ -19,8 +19,6 @@ services:
       - DELETE_PASSWORD=${DELETE_PASSWORD:-dongxiu}
       - MODELSCOPE_API_KEY=${MODELSCOPE_API_KEY:-}
       - MODELSCOPE_VISION_MODELS=${MODELSCOPE_VISION_MODELS:-Qwen/Qwen3.8-Flash-Next,Qwen/Qwen3.8-27B}
-      - GLM_API_KEY=${GLM_API_KEY:-}
-      - GLM_VISION_MODELS=${GLM_VISION_MODELS:-glm-4.6v-flash,glm-4v-flash}
     mem_limit: 256m
     memswap_limit: 256m
     logging:

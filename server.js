@@ -30,17 +30,10 @@ const SMS_PROVIDER = (process.env.SMS_PROVIDER || '').trim().toLowerCase(); // '
 const SMS_WEBHOOK_URL = (process.env.SMS_WEBHOOK_URL || '').trim();
 const SMS_WEBHOOK_TOKEN = (process.env.SMS_WEBHOOK_TOKEN || '').trim();
 
-// 在线免费视觉多模态模型配置（优先魔搭 Qwen3.8，备用智谱 GLM；Key 仅配置在服务端 .env，绝不提交 Git）
+// 魔搭免费视觉多模态模型配置（仅配置在服务端 .env，绝不提交 Git）
 const MODELSCOPE_API_KEY = (process.env.MODELSCOPE_API_KEY || '').trim();
 const MODELSCOPE_API_URL = (process.env.MODELSCOPE_API_URL || 'https://api-inference.modelscope.cn/v1/chat/completions').trim();
 const MODELSCOPE_VISION_MODELS = (process.env.MODELSCOPE_VISION_MODELS || 'Qwen/Qwen3.8-Flash-Next,Qwen/Qwen3.8-27B')
-  .split(',')
-  .map((s) => s.trim())
-  .filter(Boolean);
-
-const GLM_API_KEY = (process.env.GLM_API_KEY || '').trim();
-const GLM_API_URL = (process.env.GLM_API_URL || 'https://open.bigmodel.cn/api/paas/v4/chat/completions').trim();
-const GLM_VISION_MODELS = (process.env.GLM_VISION_MODELS || 'glm-4.6v-flash,glm-4v-flash')
   .split(',')
   .map((s) => s.trim())
   .filter(Boolean);
@@ -518,7 +511,7 @@ app.get('/api/health', (req, res) => {
     emailConfigured: isEmailConfigured(),
     smtpUser: SMTP_USER,
     smsConfigured: Boolean(SMS_PROVIDER === 'webhook' && SMS_WEBHOOK_URL),
-    visionAiConfigured: Boolean(MODELSCOPE_API_KEY || GLM_API_KEY),
+    visionAiConfigured: Boolean(MODELSCOPE_API_KEY),
     timestamp: new Date().toLocaleString(),
   });
 });
@@ -1278,23 +1271,18 @@ app.post('/api/sales', requireAuth, (req, res) => {
   }
 });
 
-// 免费在线多模态整图商品分析（优先魔搭 Qwen3.8-Flash-Next / Qwen3.8-27B，备用智谱 GLM）
+// 免费在线多模态整图商品分析（魔搭 Qwen3.8-Flash-Next / 备用 Qwen3.8-27B）
 app.post('/api/vision/analyze-batch', requireAuth, async (req, res) => {
   try {
-    const providerQueue = [];
-    if (MODELSCOPE_API_KEY) {
-      for (const m of MODELSCOPE_VISION_MODELS) {
-        providerQueue.push({ provider: 'modelscope', url: MODELSCOPE_API_URL, apiKey: MODELSCOPE_API_KEY, model: m });
-      }
+    if (!MODELSCOPE_API_KEY) {
+      return res.status(503).json({ code: 1, message: '服务端尚未配置 MODELSCOPE_API_KEY，当前仅支持端侧离线识别' });
     }
-    if (GLM_API_KEY) {
-      for (const m of GLM_VISION_MODELS) {
-        providerQueue.push({ provider: 'glm', url: GLM_API_URL, apiKey: GLM_API_KEY, model: m });
-      }
-    }
-    if (providerQueue.length === 0) {
-      return res.status(503).json({ code: 1, message: '服务端尚未配置视觉模型 Key，当前仅支持端侧离线识别' });
-    }
+    const providerQueue = MODELSCOPE_VISION_MODELS.map((m) => ({
+      provider: 'modelscope',
+      url: MODELSCOPE_API_URL,
+      apiKey: MODELSCOPE_API_KEY,
+      model: m,
+    }));
     const rawImg = String(req.body?.imageBase64 || '').trim();
     if (!rawImg) {
       return res.status(400).json({ code: 1, message: '缺少图片数据' });
@@ -1332,9 +1320,9 @@ app.post('/api/vision/analyze-batch', requireAuth, async (req, res) => {
 
     let lastErr = '';
     for (const target of providerQueue) {
-      const { provider, url, apiKey, model } = target;
+      const { url, apiKey, model } = target;
       const controller = new AbortController();
-      const timeoutMs = provider === 'modelscope' ? 35000 : (model.includes('4.6') ? 14000 : 28000);
+      const timeoutMs = 35000;
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
         const payload = {
@@ -1350,12 +1338,8 @@ app.post('/api/vision/analyze-batch', requireAuth, async (req, res) => {
           ],
           temperature: 0.1,
           max_tokens: 1024,
+          enable_thinking: false,
         };
-        if (provider === 'modelscope') {
-          payload.enable_thinking = false;
-        } else if (model.includes('4.6')) {
-          payload.thinking = { type: 'disabled' };
-        }
         const resp = await fetch(url, {
           method: 'POST',
           headers: {
