@@ -26,22 +26,32 @@
           <label class="field-label">邮箱 / 手机号 / 用户名</label>
           <input
             v-model="loginForm.account"
+            name="username"
             type="text"
             class="input"
             placeholder="请输入邮箱、手机号或用户名"
             autocomplete="username"
+            enterkeyhint="next"
             required
+            @input="onLoginFieldInput('account', $event)"
+            @change="onLoginFieldChange"
+            @animationstart="onLoginAutoFill"
           />
         </div>
         <div class="form-item">
           <label class="field-label">登录密码</label>
           <input
             v-model="loginForm.password"
+            name="password"
             type="password"
             class="input"
             placeholder="请输入密码"
             autocomplete="current-password"
+            enterkeyhint="go"
             required
+            @input="onLoginFieldInput('password', $event)"
+            @change="onLoginFieldChange"
+            @animationstart="onLoginAutoFill"
           />
         </div>
         <label v-if="biometric.supported" class="biometric-check">
@@ -262,22 +272,32 @@
             <label class="field-label">邮箱 / 手机号 / 用户名</label>
             <input
               v-model="loginForm.account"
+              name="username"
               type="text"
               class="input"
               placeholder="请输入邮箱、手机号或用户名"
               autocomplete="username"
+              enterkeyhint="next"
               required
+              @input="onLoginFieldInput('account', $event)"
+              @change="onLoginFieldChange"
+              @animationstart="onLoginAutoFill"
             />
           </div>
           <div class="form-item">
             <label class="field-label">登录密码</label>
             <input
               v-model="loginForm.password"
+              name="password"
               type="password"
               class="input"
               placeholder="请输入密码"
               autocomplete="current-password"
+              enterkeyhint="go"
               required
+              @input="onLoginFieldInput('password', $event)"
+              @change="onLoginFieldChange"
+              @animationstart="onLoginAutoFill"
             />
           </div>
           <button type="submit" class="btn btn-primary btn-lg" style="width: 100%" :disabled="submitting">
@@ -477,6 +497,54 @@ const devCodeTip = ref('');
 let timer = null;
 
 const loginForm = reactive({ account: store.lastAccount || '', password: '' });
+const prevLoginLen = { account: (store.lastAccount || '').length, password: 0 };
+const blurTimers = [];
+
+function dismissKeyboard() {
+  const blurNow = () => {
+    const el = document.activeElement;
+    if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) {
+      el.blur();
+    }
+  };
+  blurNow();
+  // Android Autofill / 系统密码管理器回填后会异步重新聚焦输入框，延迟多次失焦以彻底收起软键盘
+  for (const ms of [60, 180, 360]) {
+    blurTimers.push(setTimeout(blurNow, ms));
+  }
+}
+
+function onLoginFieldInput(field, event) {
+  const val = String(event?.target?.value ?? '');
+  const prev = prevLoginLen[field] || 0;
+  prevLoginLen[field] = val.length;
+  const inputType = event?.inputType;
+  const isAutofillLike = !inputType || inputType === 'insertReplacementText' || val.length - prev >= 3;
+  if (isAutofillLike && loginForm.account.trim() && loginForm.password) {
+    dismissKeyboard();
+  }
+}
+
+function onLoginFieldChange() {
+  if (loginForm.account.trim() && loginForm.password) {
+    dismissKeyboard();
+  }
+}
+
+function onLoginAutoFill(event) {
+  if (event?.animationName === 'onAutoFillStart') {
+    if (loginForm.account.trim() && loginForm.password) {
+      dismissKeyboard();
+    } else {
+      // 密码框可能比账号框晚几十毫秒填入，短延迟后再检查一次
+      blurTimers.push(
+        setTimeout(() => {
+          if (loginForm.account.trim() && loginForm.password) dismissKeyboard();
+        }, 80)
+      );
+    }
+  }
+}
 const regForm = reactive({ merchantName: '', email: '', code: '', password: '' });
 const resetForm = reactive({ email: '', code: '', newPassword: '' });
 const biometric = reactive({ supported: false, saved: false, meta: null });
@@ -553,6 +621,7 @@ async function onSendCode(purpose) {
 }
 
 async function onLogin() {
+  dismissKeyboard();
   submitting.value = true;
   try {
     const account = loginForm.account.trim();
@@ -631,5 +700,8 @@ async function onResetPassword() {
   }
 }
 
-onBeforeUnmount(() => clearInterval(timer));
+onBeforeUnmount(() => {
+  clearInterval(timer);
+  while (blurTimers.length) clearTimeout(blurTimers.pop());
+});
 </script>

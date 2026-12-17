@@ -6,9 +6,20 @@
           <Sparkles :size="18" class="accent-icon" />
           <span>一拍多识 · 批量上架</span>
         </div>
-        <button type="button" class="icon-close-btn" @click="closeModal" title="关闭">
-          <X :size="18" />
-        </button>
+        <div class="batch-header-actions">
+          <button
+            v-if="photoPreview && !recognizing"
+            type="button"
+            class="btn-sm btn-primary"
+            :disabled="aiAnalyzing"
+            @click="runAiWholeImageAnalysis"
+          >
+            {{ aiAnalyzing ? 'AI精析中...' : '✨ AI精析' }}
+          </button>
+          <button type="button" class="icon-close-btn" @click="closeModal" title="关闭">
+            <X :size="18" />
+          </button>
+        </div>
       </div>
 
       <div class="batch-vision-body">

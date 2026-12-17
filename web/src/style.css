@@ -1911,6 +1911,12 @@ mark {
   color: #059669;
 }
 
+.batch-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .icon-close-btn {
   border: none;
   background: #f3f4f6;
@@ -1935,6 +1941,7 @@ mark {
 
 .batch-empty-box,
 .batch-loading-box {
+  flex-shrink: 0;
   background: #ffffff;
   border: 1px dashed #cbd5e1;
   border-radius: 14px;
@@ -1978,6 +1985,7 @@ mark {
 }
 
 .batch-stage-card {
+  flex-shrink: 0;
   background: #ffffff;
   border-radius: 12px;
   border: 1px solid #e5e7eb;
@@ -2048,10 +2056,12 @@ mark {
 
 .batch-stage-btns {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
 }
 
 .batch-items-list {
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -2183,6 +2193,7 @@ mark {
 }
 
 .batch-error-box {
+  flex-shrink: 0;
   background: #fffbeb;
   border: 1px solid #fcd34d;
   border-radius: 14px;
@@ -2201,6 +2212,7 @@ mark {
 }
 
 .batch-category-bar {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -2223,4 +2235,15 @@ mark {
   background: #ecfdf5;
   border-top: 1px solid #d1fae5;
   line-height: 1.4;
+}
+
+/* 检测手机/浏览器自动填充账号密码，便于自动收起软键盘 */
+@keyframes onAutoFillStart {
+  from { opacity: 1; }
+  to { opacity: 1; }
+}
+
+input:-webkit-autofill {
+  animation-name: onAutoFillStart;
+  animation-duration: 0.001s;
 }
