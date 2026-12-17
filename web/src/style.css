@@ -1868,7 +1868,7 @@ mark {
 .batch-vision-mask {
   position: fixed;
   inset: 0;
-  z-index: 2500;
+  z-index: 1500;
   padding: 0;
   background: rgba(15, 23, 42, 0.56);
   display: flex;
@@ -2422,4 +2422,55 @@ input:-webkit-autofill {
 
 .crop-editor-footer .btn {
   flex: 1;
+}
+
+/* 退出草稿二次确认弹窗 */
+.exit-confirm-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 3200;
+  background: rgba(15, 23, 42, 0.58);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.exit-confirm-card {
+  width: 100%;
+  max-width: 320px;
+  background: #ffffff;
+  border-radius: 16px;
+  padding: 20px 18px 16px;
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.35);
+  text-align: center;
+}
+
+.exit-confirm-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: #0f172a;
+  margin-bottom: 8px;
+}
+
+.exit-confirm-msg {
+  font-size: 13px;
+  line-height: 1.5;
+  color: #475569;
+  margin-bottom: 18px;
+}
+
+.exit-confirm-actions {
+  display: flex;
+  gap: 10px;
+}
+
+.exit-confirm-actions .btn {
+  flex: 1;
+}
+
+.exit-confirm-danger {
+  background: #dc2626;
+  color: #ffffff;
+  border: 1px solid #dc2626;
 }

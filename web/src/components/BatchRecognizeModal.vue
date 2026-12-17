@@ -254,6 +254,18 @@
         </button>
       </div>
 
+      <!-- 退出草稿二次确认弹窗 -->
+      <div v-if="showExitConfirm" class="exit-confirm-mask" @click.self="showExitConfirm = false">
+        <div class="exit-confirm-card">
+          <div class="exit-confirm-title">退出拍照识别草稿？</div>
+          <div class="exit-confirm-msg">退出后将清空当前未入库的识别草稿，下次不再自动恢复。</div>
+          <div class="exit-confirm-actions">
+            <button type="button" class="btn btn-outline" @click="showExitConfirm = false">继续编辑</button>
+            <button type="button" class="btn exit-confirm-danger" @click="confirmDiscardAndClose">退出不保存</button>
+          </div>
+        </div>
+      </div>
+
       <!-- 手动调整封面裁剪弹窗 -->
       <div v-if="cropEditor.open" class="crop-editor-mask" @click.self="closeCropEditor">
         <div class="crop-editor-card">
@@ -333,7 +345,6 @@ import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue';
 import { Capacitor } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
 import { Camera as CapCamera, CameraResultType, CameraSource } from '@capacitor/camera';
-import { showConfirmDialog } from 'vant';
 import { Camera, Image as ImageIcon, Sparkles, X } from 'lucide-vue-next';
 import { store, upsertGoods, saveCategoriesList, showToast } from '../utils/store.js';
 import { api } from '../utils/api.js';
@@ -416,7 +427,7 @@ const pendingSuggestedCategories = computed(() => {
 
 let draftSaveTimer = null;
 let capAppStateHandle = null;
-let confirmExitPending = false;
+const showExitConfirm = ref(false);
 
 function buildDraftSnapshot() {
   if (!photoPreview.value || !photoPreview.value.startsWith('data:')) return null;
@@ -453,6 +464,10 @@ function onVisibilityOrHide() {
 }
 
 function handleHardwareBack() {
+  if (showExitConfirm.value) {
+    showExitConfirm.value = false;
+    return;
+  }
   if (cropEditor.value.open) {
     closeCropEditor();
     return;
@@ -558,28 +573,24 @@ function resetState() {
     customCover: false,
   };
   cropDragState = null;
+  showExitConfirm.value = false;
 }
 
 async function closeModal() {
-  if (saving.value || confirmExitPending) return;
+  if (saving.value) return;
   const hasDraftContent =
     items.value.length > 0 || (typeof photoPreview.value === 'string' && photoPreview.value.startsWith('data:'));
   if (hasDraftContent) {
-    confirmExitPending = true;
-    try {
-      await showConfirmDialog({
-        title: '退出拍照识别草稿？',
-        message: '退出后将清空当前未入库的识别草稿，下次不再自动恢复。',
-        confirmButtonText: '退出不保存',
-        cancelButtonText: '继续编辑',
-        confirmButtonColor: '#dc2626',
-      });
-    } catch {
-      confirmExitPending = false;
-      return;
-    }
-    confirmExitPending = false;
+    showExitConfirm.value = true;
+    return;
   }
+  clearTimeout(draftSaveTimer);
+  await clearBatchDraft();
+  emit('close');
+}
+
+async function confirmDiscardAndClose() {
+  showExitConfirm.value = false;
   clearTimeout(draftSaveTimer);
   await clearBatchDraft();
   emit('close');
