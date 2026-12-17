@@ -477,102 +477,17 @@ async function runAiWholeImageAnalysis() {
   aiAnalyzing.value = true;
   try {
     const prevLocalItems = [...items.value];
-    const useSom = prevLocalItems.length > 0 && !fallbackWholeImage.value;
-    const imgToSend = useSom
-      ? await renderAnnotatedImage(photoPreview.value, prevLocalItems, 1280, 0.85)
-      : await compressDataUrl(photoPreview.value, 1280, 0.85);
-
-    const payload = {
-      imageBase64: imgToSend,
-      existingCategories: store.categories,
-    };
-    if (useSom) {
-      payload.candidates = prevLocalItems.map((it) => ({
-        index: it.index,
-        ocrText: it.ocrText || it.name || '',
-        localName: it.name || '',
-      }));
-    }
-
+    const compressed = await compressDataUrl(photoPreview.value, 1280, 0.86);
     const resp = await api.analyzeBatchVision(
       store.apiBase,
       { token: store.token, storeId: store.activeStoreId },
-      payload
+      { imageBase64: compressed, existingCategories: store.categories }
     );
     const data = resp?.data || {};
     aiScene.value = data.scene || '';
-    aiModelUsed.value = data.model || 'glm-4v-flash';
+    aiModelUsed.value = data.model || 'Qwen3.8-Flash';
     fallbackWholeImage.value = false;
 
-    // 模式 1：Set-of-Mark 逐框审核（完全复用离线精准选框与裁剪图，零坐标漂移，自动剔除键盘/电脑等背景）
-    if (data.mode === 'som-review' && Array.isArray(data.results) && data.results.length > 0) {
-      const resultByIdx = new Map();
-      for (const r of data.results) {
-        const idxNum = Number(r?.index);
-        if (Number.isFinite(idxNum)) resultByIdx.set(idxNum, r);
-      }
-
-      const seenNames = new Map();
-      const kept = [];
-      let droppedCount = 0;
-
-      for (const loc of prevLocalItems) {
-        const review = resultByIdx.get(loc.index);
-        if (review && review.keep === false) {
-          droppedCount += 1;
-          continue;
-        }
-        const aiName = String(review?.name || '').trim();
-        const name = aiName || loc.name || '';
-        const rawCat = String(review?.category || '').trim();
-        const matchedCat = rawCat ? store.categories.find((c) => c === rawCat) || '' : loc.category || '';
-        const suggestedCat = matchedCat ? '' : rawCat || loc.suggestedCategory || '';
-
-        const normName = name.toLowerCase().replace(/\s+/g, '');
-        let duplicate = null;
-        if (normName.length >= 2) {
-          const inStore = store.goodsList.find(
-            (g) => String(g.name || '').toLowerCase().replace(/\s+/g, '') === normName
-          );
-          if (inStore) {
-            duplicate = { reason: '同品名', goods: inStore };
-          } else if (seenNames.has(normName)) {
-            duplicate = { reason: '同图重复', goods: { name: `#${seenNames.get(normName)}` } };
-          } else {
-            seenNames.set(normName, kept.length + 1);
-          }
-        }
-
-        const mergedCandidates = Array.from(
-          new Set([name, ...(Array.isArray(loc.candidates) ? loc.candidates : [])].filter(Boolean))
-        ).slice(0, 6);
-
-        kept.push({
-          ...loc,
-          index: kept.length + 1,
-          name,
-          candidates: mergedCandidates,
-          category: matchedCat,
-          suggestedCategory: suggestedCat,
-          categorySource: rawCat ? (matchedCat ? 'ai-exact' : 'ai-suggest') : loc.categorySource,
-          attrs: Array.isArray(review?.attrs) && review.attrs.length > 0 ? review.attrs : loc.attrs,
-          selected: !duplicate && Boolean(name),
-          duplicate,
-        });
-      }
-
-      if (kept.length === 0) {
-        showToast('AI 判断当前选框均为背景/办公设备，已保留原结果供手动调整', 'info', 3400);
-        return;
-      }
-      items.value = kept;
-      activeIndex.value = kept[0]?.index || 0;
-      const dropTip = droppedCount > 0 ? `，已自动剔除 ${droppedCount} 个背景误框` : '';
-      showToast(`AI 精析完成：保留 ${kept.length} 件商品${dropTip}`, 'success', 3200);
-      return;
-    }
-
-    // 模式 2：整图无候选框兜底
     const aiItems = Array.isArray(data.items) ? data.items : [];
     if (aiItems.length === 0) {
       showToast('AI 整图分析未发现待上架商品，已保留本地识别结果', 'info', 3000);
@@ -588,8 +503,9 @@ async function runAiWholeImageAnalysis() {
       const matchedCat = store.categories.find((c) => c === rawCat) || '';
       const suggestedCat = matchedCat ? '' : rawCat;
 
+      // 优先采用 Qwen3.8 的精准 bbox_2d 坐标裁剪，若与本地框重合度高则继承本地条码
       let bestLocal = null;
-      let bestIoU = 0.2;
+      let bestIoU = 0.3;
       for (const loc of prevLocalItems) {
         const sc = computeBoxIoU(it.box, loc.box);
         if (sc > bestIoU) {
@@ -597,9 +513,8 @@ async function runAiWholeImageAnalysis() {
           bestLocal = loc;
         }
       }
-      const finalBox = bestLocal ? bestLocal.box : it.box;
-      const cropBase64 =
-        bestLocal?.cropBase64 || (await cropImageByBox(photoPreview.value, finalBox, 0.1, 480));
+      const finalBox = it.box;
+      const cropBase64 = await cropImageByBox(photoPreview.value, finalBox, 0.08, 520);
       const barcode = bestLocal?.barcode || '';
 
       const normName = name.toLowerCase().replace(/\s+/g, '');
@@ -619,7 +534,7 @@ async function runAiWholeImageAnalysis() {
 
       mapped.push({
         index: i + 1,
-        confidence: Number(it.confidence) || 0.9,
+        confidence: Number(it.confidence) || 0.92,
         box: finalBox,
         cropBase64,
         name,

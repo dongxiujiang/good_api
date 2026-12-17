@@ -392,7 +392,7 @@ public class OnnxVisionEngine {
                     float odArea = Math.max(1f, (od.x2 - od.x1) * (od.y2 - od.y1));
                     boolean centerInside = cx >= od.x1 && cx <= od.x2 && cy >= od.y1 && cy <= od.y2;
                     // 剔除落在键盘/笔记本/屏幕内部的按键、界面按钮等子框，或与电脑/键盘高度重合的大框
-                    if ((centerInside && (sArea / odArea) < 0.28f) || computeIoU(sb, od) > 0.45f) {
+                    if ((centerInside && (sArea / odArea) < 0.28f) || computeIoU(sb, od) > 0.45f || computeIoAMin(sb, od) > 0.70f) {
                         isOfficeNoise = true;
                         break;
                     }
@@ -441,7 +441,7 @@ public class OnnxVisionEngine {
         for (ProductBox box : candidates) {
             boolean suppressed = false;
             for (ProductBox k : kept) {
-                if (computeIoU(box, k) > iouThresh) {
+                if (computeIoU(box, k) > iouThresh || (dropGiantContainer && computeIoAMin(box, k) > 0.65f)) {
                     suppressed = true;
                     break;
                 }
@@ -491,6 +491,20 @@ public class OnnxVisionEngine {
         float areaA = Math.max(1f, (a.x2 - a.x1) * (a.y2 - a.y1));
         float areaB = Math.max(1f, (b.x2 - b.x1) * (b.y2 - b.y1));
         return inter / (areaA + areaB - inter);
+    }
+
+    private static float computeIoAMin(ProductBox a, ProductBox b) {
+        float xx1 = Math.max(a.x1, b.x1);
+        float yy1 = Math.max(a.y1, b.y1);
+        float xx2 = Math.min(a.x2, b.x2);
+        float yy2 = Math.min(a.y2, b.y2);
+        float w = Math.max(0f, xx2 - xx1);
+        float h = Math.max(0f, yy2 - yy1);
+        float inter = w * h;
+        if (inter <= 0f) return 0f;
+        float areaA = Math.max(1f, (a.x2 - a.x1) * (a.y2 - a.y1));
+        float areaB = Math.max(1f, (b.x2 - b.x1) * (b.y2 - b.y1));
+        return inter / Math.min(areaA, areaB);
     }
 
     /**
