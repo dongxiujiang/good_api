@@ -28,7 +28,7 @@
             {{ b.name }} ({{ b.count }})
           </option>
         </select>
-        <button v-if="store.isNative" class="btn btn-outline" @click="showBatchRecognize = true" title="拍一张照片识别全部商品并批量上架">
+        <button v-if="store.isNative" class="btn btn-outline" @click="store.batchRecognizeOpen = true" title="拍一张照片识别全部商品并批量上架">
           <Sparkles :size="15" />
           <span>一拍多识</span>
         </button>
@@ -312,7 +312,7 @@
     />
 
     <CategoryModal :open="showCatModal" @close="showCatModal = false" />
-    <BatchRecognizeModal :open="showBatchRecognize" @close="showBatchRecognize = false" />
+    <BatchRecognizeModal :open="store.batchRecognizeOpen" @close="store.batchRecognizeOpen = false" />
     <BarcodeScanner
       :open="scannerOpen"
       :title="scannerMode === 'add' ? '扫码添加商品' : '扫码搜索商品'"
@@ -347,7 +347,6 @@ const currentCategory = ref('all');
 const searchKeyword = ref('');
 const viewMode = ref(window.innerWidth >= 960 ? 'table' : 'list');
 const showCatModal = ref(false);
-const showBatchRecognize = ref(false);
 const showMoreSheet = ref(false);
 const showAddSheet = ref(false);
 const scannerOpen = ref(false);
@@ -382,7 +381,7 @@ function onMoreSheetSelect(item) {
 }
 
 function onAddSheetSelect(item) {
-  if (item.action === 'batchPhoto') showBatchRecognize.value = true;
+  if (item.action === 'batchPhoto') store.batchRecognizeOpen = true;
   else if (item.action === 'scan') openScanner('add');
   else if (item.action === 'photo') triggerPhotoAdd();
   else if (item.action === 'manual') openAddPage({ mode: 'add' });

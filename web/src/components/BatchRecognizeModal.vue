@@ -329,12 +329,20 @@
 </template>
 
 <script setup>
-import { ref, computed, watch } from 'vue';
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue';
 import { Capacitor } from '@capacitor/core';
+import { App as CapApp } from '@capacitor/app';
 import { Camera as CapCamera, CameraResultType, CameraSource } from '@capacitor/camera';
+import { showConfirmDialog } from 'vant';
 import { Camera, Image as ImageIcon, Sparkles, X } from 'lucide-vue-next';
 import { store, upsertGoods, saveCategoriesList, showToast } from '../utils/store.js';
 import { api } from '../utils/api.js';
+import {
+  getBatchDraftScope,
+  saveBatchDraft,
+  loadBatchDraft,
+  clearBatchDraft,
+} from '../utils/batchDraft.js';
 import {
   isLocalVisionSupported,
   recognizeAllGoodsLocally,
@@ -406,10 +414,116 @@ const pendingSuggestedCategories = computed(() => {
   return Array.from(set);
 });
 
+let draftSaveTimer = null;
+let capAppStateHandle = null;
+let confirmExitPending = false;
+
+function buildDraftSnapshot() {
+  if (!photoPreview.value || !photoPreview.value.startsWith('data:')) return null;
+  return {
+    scopeKey: getBatchDraftScope(store),
+    photoPreview: photoPreview.value,
+    items: items.value,
+    aiScene: aiScene.value,
+    aiModelUsed: aiModelUsed.value,
+    detectorMode: detectorMode.value,
+    fallbackWholeImage: fallbackWholeImage.value,
+    activeIndex: activeIndex.value,
+  };
+}
+
+function flushSaveDraft() {
+  clearTimeout(draftSaveTimer);
+  if (!props.open || saving.value) return;
+  const snap = buildDraftSnapshot();
+  if (snap) saveBatchDraft(snap);
+}
+
+function scheduleSaveDraft() {
+  if (!props.open || saving.value || recognizing.value) return;
+  clearTimeout(draftSaveTimer);
+  draftSaveTimer = setTimeout(() => {
+    const snap = buildDraftSnapshot();
+    if (snap) saveBatchDraft(snap);
+  }, 320);
+}
+
+function onVisibilityOrHide() {
+  if (document.hidden) flushSaveDraft();
+}
+
+function handleHardwareBack() {
+  if (cropEditor.value.open) {
+    closeCropEditor();
+    return;
+  }
+  closeModal();
+}
+
+onMounted(() => {
+  store.batchRecognizeBackHandler = handleHardwareBack;
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibilityOrHide);
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pagehide', flushSaveDraft);
+  }
+  if (Capacitor.isNativePlatform()) {
+    CapApp.addListener('appStateChange', ({ isActive }) => {
+      if (!isActive) flushSaveDraft();
+    })
+      .then((h) => {
+        capAppStateHandle = h;
+      })
+      .catch(() => {});
+  }
+});
+
+onBeforeUnmount(() => {
+  clearTimeout(draftSaveTimer);
+  if (store.batchRecognizeBackHandler === handleHardwareBack) {
+    store.batchRecognizeBackHandler = null;
+  }
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', onVisibilityOrHide);
+  }
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('pagehide', flushSaveDraft);
+  }
+  if (capAppStateHandle) {
+    capAppStateHandle.remove?.();
+    capAppStateHandle = null;
+  }
+});
+
+watch(
+  [photoPreview, items, aiScene, aiModelUsed, detectorMode, fallbackWholeImage, activeIndex],
+  () => {
+    scheduleSaveDraft();
+  },
+  { deep: true }
+);
+
 watch(
   () => props.open,
-  (val) => {
+  async (val) => {
     if (val) {
+      if (!photoPreview.value && items.value.length === 0 && !recognizing.value) {
+        const draft = await loadBatchDraft(getBatchDraftScope(store));
+        if (draft && props.open) {
+          photoPreview.value = draft.photoPreview || '';
+          items.value = Array.isArray(draft.items) ? draft.items : [];
+          aiScene.value = draft.aiScene || '';
+          aiModelUsed.value = draft.aiModelUsed || '';
+          detectorMode.value = draft.detectorMode || '';
+          fallbackWholeImage.value = Boolean(draft.fallbackWholeImage);
+          activeIndex.value = Number(draft.activeIndex) || items.value[0]?.index || 0;
+          if (items.value.length > 0) {
+            showToast(`已自动恢复上次识别草稿（${items.value.length} 件）`, 'info', 2400);
+          }
+          return;
+        }
+      }
       setTimeout(() => {
         if (props.open && !photoPreview.value && !recognizing.value) {
           pickPhoto('camera');
@@ -418,7 +532,8 @@ watch(
     } else {
       resetState();
     }
-  }
+  },
+  { immediate: true }
 );
 
 function resetState() {
@@ -445,8 +560,28 @@ function resetState() {
   cropDragState = null;
 }
 
-function closeModal() {
-  if (saving.value) return;
+async function closeModal() {
+  if (saving.value || confirmExitPending) return;
+  const hasDraftContent =
+    items.value.length > 0 || (typeof photoPreview.value === 'string' && photoPreview.value.startsWith('data:'));
+  if (hasDraftContent) {
+    confirmExitPending = true;
+    try {
+      await showConfirmDialog({
+        title: '退出拍照识别草稿？',
+        message: '退出后将清空当前未入库的识别草稿，下次不再自动恢复。',
+        confirmButtonText: '退出不保存',
+        cancelButtonText: '继续编辑',
+        confirmButtonColor: '#dc2626',
+      });
+    } catch {
+      confirmExitPending = false;
+      return;
+    }
+    confirmExitPending = false;
+  }
+  clearTimeout(draftSaveTimer);
+  await clearBatchDraft();
   emit('close');
 }
 
@@ -497,6 +632,7 @@ async function processImageBlob(fileOrBlob) {
   detectorMode.value = '';
   aiScene.value = '';
   aiModelUsed.value = '';
+  await clearBatchDraft();
   try {
     photoPreview.value = URL.createObjectURL(fileOrBlob);
   } catch {}
@@ -540,6 +676,7 @@ async function processImageBlob(fileOrBlob) {
     );
     items.value = enhancedItems;
     activeIndex.value = enhancedItems[0]?.index || 0;
+    flushSaveDraft();
     const namedCount = res.items.filter((i) => i.name).length;
     if (res.items.length > 0 && namedCount > 0) {
       showToast(`已识别出 ${res.items.length} 件商品（${namedCount} 件已提取品名）`, 'success');
@@ -649,6 +786,7 @@ async function runAiWholeImageAnalysis() {
     }
     items.value = mapped;
     activeIndex.value = mapped[0]?.index || 0;
+    flushSaveDraft();
     showToast(`AI 整图精析完成：识别出 ${mapped.length} 件商品`, 'success');
   } catch (err) {
     showToast(err?.message || '在线 AI 整图精析暂不可用，已保留本地离线结果', 'error', 3600);
@@ -824,6 +962,7 @@ function applyCropEditor() {
   if (cropEditor.value.preview) {
     target.cropBase64 = cropEditor.value.preview;
   }
+  flushSaveDraft();
   showToast(`已更新 #${target.index} 商品封面`, 'success');
   closeCropEditor();
 }
@@ -911,6 +1050,8 @@ async function saveSelectedItems() {
       savedProgress.value += 1;
     }
     showToast(`已成功批量上架 ${chosen.length} 件商品到对应分类`, 'success', 3200);
+    clearTimeout(draftSaveTimer);
+    await clearBatchDraft();
     emit('close');
   } catch (err) {
     showToast('批量入库失败：' + (err?.message || '未知错误'), 'error');

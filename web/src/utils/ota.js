@@ -25,6 +25,7 @@ export async function checkOtaUpdate({ manual = false } = {}) {
     if (manual) showToast('网页端刷新页面即可获取最新版本', 'info');
     return;
   }
+  if (!manual && store.batchRecognizeOpen) return;
   if (checking) return;
   checking = true;
 

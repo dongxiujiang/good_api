@@ -46,6 +46,8 @@ export const store = reactive({
   editContext: null,
   previewImageUrl: '',
   previewImageTitle: '',
+  batchRecognizeOpen: false,
+  batchRecognizeBackHandler: null,
 
   toast: { visible: false, message: '', type: 'info' },
 });
