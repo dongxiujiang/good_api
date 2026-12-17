@@ -359,8 +359,8 @@ public class OnnxVisionEngine {
     }
 
     /**
-     * 过滤掉 SKU-110K 误将笔记本键盘网格按键当成小商品的细碎误框，
-     * 同时当键盘大框下方/上方已有明显前景商品覆盖时，剔除占画面过大的背景键盘框。
+     * 过滤掉 SKU-110K 误将笔记本屏幕/键盘网格按键当成小商品的误框，
+     * 并在画面中存在其他待售商品时，自动剔除笔记本电脑/显示器/键盘/鼠标等办公背景设备框。
      */
     public List<ProductBox> filterKeyboardNoise(
             List<ProductBox> skuBoxes,
@@ -368,12 +368,13 @@ public class OnnxVisionEngine {
             int origW,
             int origH
     ) {
-        List<ProductBox> keyboards = new ArrayList<>();
+        List<ProductBox> officeDevices = new ArrayList<>();
         List<ProductBox> foregroundGeneral = new ArrayList<>();
         if (generalBoxes != null) {
             for (ProductBox b : generalBoxes) {
-                if (b.classId == 66) { // COCO keyboard
-                    keyboards.add(b);
+                // COCO: 62=tv/monitor, 63=laptop, 64=mouse, 65=remote, 66=keyboard
+                if (b.classId == 62 || b.classId == 63 || b.classId == 64 || b.classId == 65 || b.classId == 66) {
+                    officeDevices.add(b);
                 } else {
                     foregroundGeneral.add(b);
                 }
@@ -383,47 +384,32 @@ public class OnnxVisionEngine {
         List<ProductBox> cleanedSku = new ArrayList<>();
         if (skuBoxes != null) {
             for (ProductBox sb : skuBoxes) {
-                boolean isKeyNoise = false;
+                boolean isOfficeNoise = false;
                 float cx = (sb.x1 + sb.x2) * 0.5f;
                 float cy = (sb.y1 + sb.y2) * 0.5f;
                 float sArea = Math.max(1f, (sb.x2 - sb.x1) * (sb.y2 - sb.y1));
-                for (ProductBox kb : keyboards) {
-                    float kbArea = Math.max(1f, (kb.x2 - kb.x1) * (kb.y2 - kb.y1));
-                    if (cx >= kb.x1 && cx <= kb.x2 && cy >= kb.y1 && cy <= kb.y2 && (sArea / kbArea) < 0.18f) {
-                        isKeyNoise = true;
+                for (ProductBox od : officeDevices) {
+                    float odArea = Math.max(1f, (od.x2 - od.x1) * (od.y2 - od.y1));
+                    boolean centerInside = cx >= od.x1 && cx <= od.x2 && cy >= od.y1 && cy <= od.y2;
+                    // 剔除落在键盘/笔记本/屏幕内部的按键、界面按钮等子框，或与电脑/键盘高度重合的大框
+                    if ((centerInside && (sArea / odArea) < 0.28f) || computeIoU(sb, od) > 0.45f) {
+                        isOfficeNoise = true;
                         break;
                     }
                 }
-                if (!isKeyNoise) {
+                if (!isOfficeNoise) {
                     cleanedSku.add(sb);
                 }
             }
         }
 
-        // 若某键盘框占画面 >35% 且上面放着其他前景商品（如一罐口香糖放在键盘上拍），视该键盘为背景垫面并过滤
-        float imgArea = Math.max(1f, (float) origW * origH);
         List<ProductBox> combined = new ArrayList<>(cleanedSku);
         combined.addAll(foregroundGeneral);
-        for (ProductBox kb : keyboards) {
-            float kbArea = Math.max(1f, (kb.x2 - kb.x1) * (kb.y2 - kb.y1));
-            boolean isSurfaceUnderItem = false;
-            if (kbArea / imgArea > 0.35f) {
-                for (ProductBox fg : foregroundGeneral) {
-                    float xx1 = Math.max(kb.x1, fg.x1);
-                    float yy1 = Math.max(kb.y1, fg.y1);
-                    float xx2 = Math.min(kb.x2, fg.x2);
-                    float yy2 = Math.min(kb.y2, fg.y2);
-                    float inter = Math.max(0f, xx2 - xx1) * Math.max(0f, yy2 - yy1);
-                    float fgArea = Math.max(1f, (fg.x2 - fg.x1) * (fg.y2 - fg.y1));
-                    if (inter / fgArea > 0.15f) {
-                        isSurfaceUnderItem = true;
-                        break;
-                    }
-                }
-            }
-            if (!isSurfaceUnderItem) {
-                combined.add(kb);
-            }
+
+        // 只要画面中已检出其他商品，就将笔记本/屏幕/键盘/鼠标视为桌面背景直接过滤；
+        // 仅当整张图里完全没有其他商品时（例如专门单拍一台电脑或一把键盘上架），才保留办公设备框。
+        if (combined.isEmpty() && !officeDevices.isEmpty()) {
+            combined.addAll(officeDevices);
         }
         return combined;
     }

@@ -693,6 +693,7 @@ export async function recognizeAllGoodsLocally(
       selected: !duplicate && Boolean(name),
       duplicate,
       rawLineCount: lines.length,
+      ocrText: fullText.replace(/\s+/g, ' ').trim().slice(0, 140),
     };
   });
 
@@ -705,4 +706,60 @@ export async function recognizeAllGoodsLocally(
     fallbackWholeImage: Boolean(raw?.fallbackWholeImage),
     items,
   };
+}
+
+/**
+ * 在原图上绘制编号绿框 (#1, #2, ...) 用于 Set-of-Mark (SoM) 逐框 AI 审核，
+ * 避免在线视觉模型猜测坐标漂移，同时保留离线 YOLO 的精准选框与裁剪图。
+ */
+export async function renderAnnotatedImage(dataUrl, items = [], maxSide = 1280, quality = 0.85) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const ratio = Math.min(1, maxSide / Math.max(img.width, img.height));
+      const w = Math.max(1, Math.round(img.width * ratio));
+      const h = Math.max(1, Math.round(img.height * ratio));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, w, h);
+
+      const lineW = Math.max(3, Math.round(Math.min(w, h) * 0.005));
+      const fontSize = Math.max(16, Math.round(Math.min(w, h) * 0.028));
+      ctx.font = `bold ${fontSize}px sans-serif`;
+      ctx.textBaseline = 'top';
+
+      for (const it of items) {
+        const b = it?.box;
+        if (!b) continue;
+        const x = Math.max(0, Math.min(1, Number(b.x) || 0)) * w;
+        const y = Math.max(0, Math.min(1, Number(b.y) || 0)) * h;
+        const bw = Math.max(0.02, Math.min(1, Number(b.w) || 0.1)) * w;
+        const bh = Math.max(0.02, Math.min(1, Number(b.h) || 0.1)) * h;
+
+        ctx.strokeStyle = '#00e676';
+        ctx.lineWidth = lineW;
+        ctx.strokeRect(x, y, bw, bh);
+
+        const label = `#${it.index}`;
+        const tw = ctx.measureText(label).width;
+        const padX = 6;
+        const padY = 3;
+        const tagW = tw + padX * 2;
+        const tagH = fontSize + padY * 2;
+        const tagX = Math.min(Math.max(0, x), Math.max(0, w - tagW));
+        const tagY = Math.min(Math.max(0, y), Math.max(0, h - tagH));
+
+        ctx.fillStyle = '#059669';
+        ctx.fillRect(tagX, tagY, tagW, tagH);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText(label, tagX + padX, tagY + padY);
+      }
+
+      resolve(canvas.toDataURL('image/jpeg', quality));
+    };
+    img.onerror = () => reject(new Error('生成标注图失败'));
+    img.src = dataUrl;
+  });
 }

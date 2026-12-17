@@ -1288,19 +1288,53 @@ app.post('/api/vision/analyze-batch', requireAuth, async (req, res) => {
     const existingCategories = Array.isArray(req.body?.existingCategories)
       ? req.body.existingCategories.map((c) => String(c || '').trim()).filter(Boolean).slice(0, 40)
       : [];
+    const candidates = Array.isArray(req.body?.candidates)
+      ? req.body.candidates
+          .map((c) => ({
+            index: Number(c?.index),
+            ocrText: String(c?.ocrText || '').trim().slice(0, 140),
+            localName: String(c?.localName || '').trim().slice(0, 60),
+          }))
+          .filter((c) => Number.isFinite(c.index) && c.index > 0)
+          .slice(0, 45)
+      : [];
+    const isSomMode = candidates.length > 0;
 
     const catHint = existingCategories.length
-      ? `店铺现有分类：${existingCategories.join('、')}。若商品属于现有分类请优先复用；若属于全新商品品类，请给出简洁合理的中文新品类名（如：数码配件、办公文具、居家日用、个护清洁等）。`
-      : '请为每件商品给出简洁合理的中文分类名（如：饮料、零食、日化、数码配件、办公文具等）。';
+      ? `店铺现有分类：${existingCategories.join('、')}。若商品属于现有分类请优先复用；若属于全新商品品类，请给出简洁合理的中文新品类名（如：茶饮、日用百货、杯具、数码配件、办公文具等）。`
+      : '请为每件商品给出简洁合理的中文分类名（如：饮料、零食、茶饮、日化、日用百货、杯具等）。';
 
-    const prompt = `你是零售/便利店商品上架助手。请先整体理解照片场景，严格区分「真正需要上架的商品」与「无关背景杂物」（如办公桌、电脑屏幕、键盘、网线、插线板、货架栏杆、人手等，这些背景不要列为商品）。
+    const prompt = isSomMode
+      ? `你是专业零售/便利店商品上架审核助手。图片中已用绿色编号框标出 ${candidates.length} 个候选区域（#1~#${candidates.length}），端侧 PP-OCRv5 读取的各框参考文字如下：
+${candidates.map((c) => `- #${c.index}: OCR="${c.ocrText || '无'}", 本地初判="${c.localName || '无'}"`).join('\n')}
+
 ${catHint}
-请针对画面中所有清晰可见的待上架商品，仅输出严格 JSON（不要输出解释文字），格式如下：
+请逐一审核每个编号框：
+1. **必须剔除（keep=false）**：笔记本电脑、显示器/屏幕、键盘、鼠标、电源适配器/充电器、网线/数据线、插线板、桌子、椅子、人手/人物等办公设备或无关背景杂物。
+2. **必须保留（keep=true）**：所有真实的食品、饮料、茶叶、口香糖、零食袋、抽纸/纸巾、水杯/保温杯、文具、日化等可售商品或日用品。
+3. **严禁编造品牌或口味**：优先准确保留包装上真实印刷的中文/英文品牌与品名（结合画面与 OCR 文字，例如「益达草本清爽口香糖」「嘉木东来 凤凰单丛茶」）；看不清文字的日用品用客观名称（如「黑色保温杯」「橙色包装抽纸」「袋装零食」），绝不胡乱猜测未出现的口味或品牌。
+4. 仅输出严格 JSON（不要输出解释文字或 Markdown 代码块）：
+{
+  "scene": "一句话概括照片整体内容",
+  "results": [
+    {
+      "index": 1,
+      "keep": true,
+      "name": "完整商品名称",
+      "category": "建议分类名",
+      "specs": [{"key": "规格或口味", "value": "真实可见的值"}]
+    }
+  ]
+}`
+      : `你是零售/便利店商品上架助手。请先整体理解照片场景，严格区分「真正需要上架的商品」与「无关背景杂物」（笔记本电脑、显示器/屏幕、键盘、鼠标、电源适配器、网线、插线板、桌子、人手等，这些不要列为商品）。
+${catHint}
+严禁编造包装上未出现的品牌或口味，优先准确读取包装真实文字，无文字日用品用客观品类命名。
+请仅输出严格 JSON（不要输出解释文字）：
 {
   "scene": "一句话概括照片整体内容",
   "items": [
     {
-      "name": "完整商品名称（品牌+品名+口味/款型）",
+      "name": "完整商品名称",
       "category": "建议分类名",
       "specs": [{"key": "规格名", "value": "规格值"}],
       "bbox_2d": [ymin, xmin, ymax, xmax],
@@ -1308,7 +1342,7 @@ ${catHint}
     }
   ]
 }
-注意：bbox_2d 为 0~1000 归一化坐标；同图出现多件完全相同商品时可去重只保留 1 条或标注不同口味。`;
+注意：bbox_2d 为 0~1000 归一化坐标。`;
 
     let lastErr = '';
     for (const model of GLM_VISION_MODELS) {
@@ -1361,6 +1395,39 @@ ${catHint}
           continue;
         }
         const resultObj = JSON.parse(cleaned.slice(jsonStart, jsonEnd + 1));
+
+        if (isSomMode) {
+          const rawResults = Array.isArray(resultObj.results) ? resultObj.results : [];
+          const results = rawResults
+            .map((r) => {
+              const idx = Number(r?.index);
+              if (!Number.isFinite(idx) || idx <= 0) return null;
+              const specs = Array.isArray(r?.specs)
+                ? r.specs
+                    .map((s) => ({ key: String(s?.key || '').trim(), value: String(s?.value || '').trim() }))
+                    .filter((s) => s.key && s.value)
+                    .slice(0, 6)
+                : [];
+              return {
+                index: idx,
+                keep: r?.keep !== false,
+                name: String(r?.name || '').trim(),
+                category: String(r?.category || '').trim(),
+                attrs: specs,
+              };
+            })
+            .filter(Boolean);
+          return res.json({
+            code: 0,
+            data: {
+              mode: 'som-review',
+              model,
+              scene: String(resultObj.scene || '').trim(),
+              results,
+            },
+          });
+        }
+
         const rawItems = Array.isArray(resultObj.items) ? resultObj.items : [];
         const items = rawItems
           .map((it, idx) => {
