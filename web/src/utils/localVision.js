@@ -537,7 +537,8 @@ export async function recognizeAllGoodsLocally(
     imageDataUrl: base64,
     imageWidth: raw?.imageWidth || 0,
     imageHeight: raw?.imageHeight || 0,
-    engine: raw?.engine || 'yolo11n-sku110k+ppocrv5',
+    engine: raw?.engine || 'yolo11n-sku110k+general+ppocrv5',
+    detectorMode: raw?.detectorMode || '',
     fallbackWholeImage: Boolean(raw?.fallbackWholeImage),
     items,
   };

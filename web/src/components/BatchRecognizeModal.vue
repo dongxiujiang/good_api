@@ -77,7 +77,7 @@
             <div class="batch-stage-bar">
               <span class="muted-sm">
                 检出 <strong>{{ items.length }}</strong> 件 · 已选 <strong>{{ selectedCount }}</strong> 件
-                <template v-if="fallbackWholeImage">（整图兜底）</template>
+                <template v-if="detectorModeLabel">（{{ detectorModeLabel }}）</template>
               </span>
               <div class="batch-stage-btns">
                 <button type="button" class="btn-sm" @click="toggleSelectAll">
@@ -240,6 +240,7 @@ const recognizing = ref(false);
 const saving = ref(false);
 const savedProgress = ref(0);
 const fallbackWholeImage = ref(false);
+const detectorMode = ref('');
 const activeIndex = ref(0);
 const items = ref([]);
 const errorMsg = ref('');
@@ -252,6 +253,13 @@ const apkDownloadUrl = computed(() => {
 
 const selectedCount = computed(() => items.value.filter((i) => i.selected).length);
 const allSelected = computed(() => items.value.length > 0 && selectedCount.value === items.value.length);
+const detectorModeLabel = computed(() => {
+  if (fallbackWholeImage.value || detectorMode.value === 'whole-image') return '整图兜底';
+  if (detectorMode.value === 'yolo11n-general') return '通用多物体检测';
+  if (detectorMode.value === 'sku110k-low') return '货架低阈值补检';
+  if (detectorMode.value === 'mlkit-object') return '无类别多物体检测';
+  return '';
+});
 
 watch(
   () => props.open,
@@ -334,6 +342,7 @@ async function processImageBlob(fileOrBlob) {
   isOldApkError.value = false;
   items.value = [];
   fallbackWholeImage.value = false;
+  detectorMode.value = '';
   try {
     photoPreview.value = URL.createObjectURL(fileOrBlob);
   } catch {}
@@ -346,6 +355,7 @@ async function processImageBlob(fileOrBlob) {
     });
     photoPreview.value = res.imageDataUrl || photoPreview.value;
     fallbackWholeImage.value = res.fallbackWholeImage;
+    detectorMode.value = res.detectorMode || '';
     items.value = res.items;
     activeIndex.value = res.items[0]?.index || 0;
     const namedCount = res.items.filter((i) => i.name).length;

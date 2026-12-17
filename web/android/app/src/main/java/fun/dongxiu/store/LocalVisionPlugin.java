@@ -2,6 +2,7 @@ package fun.dongxiu.store;
 
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Rect;
 import android.util.Base64;
 
 import com.getcapacitor.JSArray;
@@ -19,6 +20,10 @@ import com.google.mlkit.vision.label.ImageLabel;
 import com.google.mlkit.vision.label.ImageLabeler;
 import com.google.mlkit.vision.label.ImageLabeling;
 import com.google.mlkit.vision.label.defaults.ImageLabelerOptions;
+import com.google.mlkit.vision.objects.DetectedObject;
+import com.google.mlkit.vision.objects.ObjectDetection;
+import com.google.mlkit.vision.objects.ObjectDetector;
+import com.google.mlkit.vision.objects.defaults.ObjectDetectorOptions;
 
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
@@ -32,6 +37,7 @@ public class LocalVisionPlugin extends Plugin {
     private OnnxVisionEngine onnxEngine;
     private BarcodeScanner barcodeScanner;
     private ImageLabeler imageLabeler;
+    private ObjectDetector objectDetector;
 
     private synchronized void ensureClients() {
         if (onnxEngine == null) {
@@ -45,6 +51,13 @@ public class LocalVisionPlugin extends Plugin {
                     .setConfidenceThreshold(0.55f)
                     .build();
             imageLabeler = ImageLabeling.getClient(opts);
+        }
+        if (objectDetector == null) {
+            ObjectDetectorOptions objOpts = new ObjectDetectorOptions.Builder()
+                    .setDetectorMode(ObjectDetectorOptions.SINGLE_IMAGE_MODE)
+                    .enableMultipleObjects()
+                    .build();
+            objectDetector = ObjectDetection.getClient(objOpts);
         }
     }
 
@@ -199,11 +212,63 @@ public class LocalVisionPlugin extends Plugin {
 
                 List<OnnxVisionEngine.ProductBox> boxes =
                         onnxEngine.detectProducts(bitmap, confThresh, 0.45f, maxItems);
+                String detectorMode = "sku110k";
+
+                // 阶段 2：货架模型检出 <= 1 件时，切换通用多目标 YOLO11n + 低阈值货架重试（适配散放桌面/地面物品）
+                if (boxes.size() <= 1) {
+                    try {
+                        List<OnnxVisionEngine.ProductBox> generalBoxes =
+                                onnxEngine.detectGeneralObjects(bitmap, 0.20f, 0.45f, maxItems);
+                        if (!generalBoxes.isEmpty()) {
+                            boxes = onnxEngine.mergeAndSortBoxes(boxes, generalBoxes, 0.45f, maxItems, imgW, imgH);
+                            detectorMode = "yolo11n-general";
+                        }
+                    } catch (Exception ignored) {}
+
+                    if (boxes.size() <= 1) {
+                        try {
+                            List<OnnxVisionEngine.ProductBox> lowSkuBoxes =
+                                    onnxEngine.detectProducts(bitmap, 0.14f, 0.45f, maxItems);
+                            if (lowSkuBoxes.size() > boxes.size()) {
+                                boxes = onnxEngine.mergeAndSortBoxes(boxes, lowSkuBoxes, 0.45f, maxItems, imgW, imgH);
+                                detectorMode = "sku110k-low";
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                }
+
+                // 阶段 3：若仍 <= 1 件，调用 ML Kit 无类别限制多物体检测（兜底非 COCO 包装盒/日用品/零食袋）
+                if (boxes.size() <= 1) {
+                    try {
+                        InputImage wholeInput = InputImage.fromBitmap(bitmap, 0);
+                        List<DetectedObject> detected = Tasks.await(objectDetector.process(wholeInput));
+                        if (detected != null && !detected.isEmpty()) {
+                            List<OnnxVisionEngine.ProductBox> mlBoxes = new ArrayList<>();
+                            float minSide = Math.max(24f, Math.min(imgW, imgH) * 0.03f);
+                            for (DetectedObject obj : detected) {
+                                Rect r = obj.getBoundingBox();
+                                int x1 = Math.max(0, r.left);
+                                int y1 = Math.max(0, r.top);
+                                int x2 = Math.min(imgW, r.right);
+                                int y2 = Math.min(imgH, r.bottom);
+                                if ((x2 - x1) >= minSide && (y2 - y1) >= minSide) {
+                                    mlBoxes.add(new OnnxVisionEngine.ProductBox(x1, y1, x2, y2, 0.50f));
+                                }
+                            }
+                            if (!mlBoxes.isEmpty()) {
+                                boxes = onnxEngine.mergeAndSortBoxes(boxes, mlBoxes, 0.45f, maxItems, imgW, imgH);
+                                detectorMode = "mlkit-object";
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                }
+
                 boolean fallbackWholeImage = false;
                 if (boxes.isEmpty()) {
                     boxes = new ArrayList<>();
                     boxes.add(new OnnxVisionEngine.ProductBox(0, 0, imgW, imgH, 1.0f));
                     fallbackWholeImage = true;
+                    detectorMode = "whole-image";
                 }
 
                 JSArray itemsArr = new JSArray();
@@ -245,7 +310,8 @@ public class LocalVisionPlugin extends Plugin {
                 JSObject result = new JSObject();
                 result.put("imageWidth", imgW);
                 result.put("imageHeight", imgH);
-                result.put("engine", "yolo11n-sku110k+ppocrv5");
+                result.put("engine", "yolo11n-sku110k+general+ppocrv5");
+                result.put("detectorMode", detectorMode);
                 result.put("fallbackWholeImage", fallbackWholeImage);
                 result.put("items", itemsArr);
                 call.resolve(result);
@@ -266,6 +332,7 @@ public class LocalVisionPlugin extends Plugin {
             if (onnxEngine != null) onnxEngine.close();
             if (barcodeScanner != null) barcodeScanner.close();
             if (imageLabeler != null) imageLabeler.close();
+            if (objectDetector != null) objectDetector.close();
         } catch (Exception ignored) {}
         executor.shutdown();
     }

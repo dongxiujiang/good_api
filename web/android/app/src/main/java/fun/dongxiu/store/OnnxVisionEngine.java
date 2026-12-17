@@ -32,6 +32,7 @@ import ai.onnxruntime.OrtSession;
 public class OnnxVisionEngine {
     private static final String ASSET_DIR = "models";
     private static final String YOLO_MODEL = "sku110k-yolo11-n640.onnx";
+    private static final String GENERAL_YOLO_MODEL = "yolo11n_640.onnx";
     private static final String DET_MODEL = "ppocrv5_det.onnx";
     private static final String REC_MODEL = "ppocrv5_rec.onnx";
     private static final String DICT_FILE = "ppocrv5_dict.txt";
@@ -81,9 +82,11 @@ public class OnnxVisionEngine {
     private final Context appContext;
     private OrtEnvironment env;
     private OrtSession yoloSession;
+    private OrtSession generalYoloSession;
     private OrtSession detSession;
     private OrtSession recSession;
     private String yoloInputName;
+    private String generalYoloInputName;
     private String detInputName;
     private String recInputName;
     private List<String> vocab;
@@ -154,6 +157,17 @@ public class OnnxVisionEngine {
         }
     }
 
+    private synchronized void ensureGeneralYolo() throws Exception {
+        ensureEnv();
+        if (generalYoloSession == null) {
+            File f = ensureModelFile(GENERAL_YOLO_MODEL);
+            try (OrtSession.SessionOptions opts = buildSessionOptions()) {
+                generalYoloSession = env.createSession(f.getAbsolutePath(), opts);
+                generalYoloInputName = generalYoloSession.getInputNames().iterator().next();
+            }
+        }
+    }
+
     private synchronized void ensureOcr() throws Exception {
         ensureEnv();
         if (vocab == null) {
@@ -185,11 +199,25 @@ public class OnnxVisionEngine {
         }
     }
 
-    /**
-     * 使用 SKU-110K YOLO11n 检测图中所有零售商品外框
-     */
-    public List<ProductBox> detectProducts(Bitmap src, float confThresh, float iouThresh, int maxBoxes) throws Exception {
-        ensureYolo();
+    private static class YoloInput {
+        final float[] data;
+        final float scale;
+        final int padX;
+        final int padY;
+        final int origW;
+        final int origH;
+
+        YoloInput(float[] data, float scale, int padX, int padY, int origW, int origH) {
+            this.data = data;
+            this.scale = scale;
+            this.padX = padX;
+            this.padY = padY;
+            this.origW = origW;
+            this.origH = origH;
+        }
+    }
+
+    private YoloInput prepareYoloInput(Bitmap src) {
         int origW = src.getWidth();
         int origH = src.getHeight();
         float scale = Math.min((float) YOLO_SIZE / origW, (float) YOLO_SIZE / origH);
@@ -216,15 +244,35 @@ public class OnnxVisionEngine {
             inputData[planeSize + i] = ((p >> 8) & 0xFF) / 255.0f;
             inputData[2 * planeSize + i] = (p & 0xFF) / 255.0f;
         }
+        return new YoloInput(inputData, scale, padX, padY, origW, origH);
+    }
+
+    private static boolean isIgnoredGeneralClass(int clsIdx) {
+        // 过滤人物与大背景家具，避免拍桌面散放物品时把整张桌子/背景框成单个大框
+        return clsIdx == 0   // person
+                || clsIdx == 13 // bench
+                || clsIdx == 56 // chair
+                || clsIdx == 57 // couch
+                || clsIdx == 59 // bed
+                || clsIdx == 60 // dining table
+                || clsIdx == 61; // toilet
+    }
+
+    /**
+     * 使用 SKU-110K YOLO11n 检测图中所有零售商品外框
+     */
+    public List<ProductBox> detectProducts(Bitmap src, float confThresh, float iouThresh, int maxBoxes) throws Exception {
+        ensureYolo();
+        YoloInput inp = prepareYoloInput(src);
 
         List<ProductBox> candidates = new ArrayList<>();
         try (OnnxTensor inputTensor = OnnxTensor.createTensor(
-                env, FloatBuffer.wrap(inputData), new long[]{1, 3, YOLO_SIZE, YOLO_SIZE});
+                env, FloatBuffer.wrap(inp.data), new long[]{1, 3, YOLO_SIZE, YOLO_SIZE});
              OrtSession.Result result = yoloSession.run(Collections.singletonMap(yoloInputName, inputTensor))) {
             float[][][] out = (float[][][]) result.get(0).getValue(); // [1, 5, 8400]
             float[][] rows = out[0];
             int numAnchors = rows[0].length;
-            float minSide = Math.max(18f, Math.min(origW, origH) * 0.022f);
+            float minSide = Math.max(18f, Math.min(inp.origW, inp.origH) * 0.022f);
 
             for (int i = 0; i < numAnchors; i++) {
                 float conf = rows[4][i];
@@ -234,22 +282,98 @@ public class OnnxVisionEngine {
                 float bw = rows[2][i];
                 float bh = rows[3][i];
 
-                float x1 = (cx - bw * 0.5f - padX) / scale;
-                float y1 = (cy - bh * 0.5f - padY) / scale;
-                float x2 = (cx + bw * 0.5f - padX) / scale;
-                float y2 = (cy + bh * 0.5f - padY) / scale;
+                float x1 = (cx - bw * 0.5f - inp.padX) / inp.scale;
+                float y1 = (cy - bh * 0.5f - inp.padY) / inp.scale;
+                float x2 = (cx + bw * 0.5f - inp.padX) / inp.scale;
+                float y2 = (cy + bh * 0.5f - inp.padY) / inp.scale;
 
-                x1 = Math.max(0f, Math.min(origW - 1f, x1));
-                y1 = Math.max(0f, Math.min(origH - 1f, y1));
-                x2 = Math.max(0f, Math.min(origW, x2));
-                y2 = Math.max(0f, Math.min(origH, y2));
+                x1 = Math.max(0f, Math.min(inp.origW - 1f, x1));
+                y1 = Math.max(0f, Math.min(inp.origH - 1f, y1));
+                x2 = Math.max(0f, Math.min(inp.origW, x2));
+                y2 = Math.max(0f, Math.min(inp.origH, y2));
 
                 if ((x2 - x1) < minSide || (y2 - y1) < minSide) continue;
                 candidates.add(new ProductBox(x1, y1, x2, y2, conf));
             }
         }
 
-        // NMS
+        return nmsAndSortBoxes(candidates, iouThresh, maxBoxes, inp.origW, inp.origH, false);
+    }
+
+    /**
+     * 使用通用 COCO 80 类 YOLO11n 检测散放桌面/地面物品（非货架场景兜底）
+     */
+    public List<ProductBox> detectGeneralObjects(Bitmap src, float confThresh, float iouThresh, int maxBoxes) throws Exception {
+        ensureGeneralYolo();
+        YoloInput inp = prepareYoloInput(src);
+
+        List<ProductBox> candidates = new ArrayList<>();
+        try (OnnxTensor inputTensor = OnnxTensor.createTensor(
+                env, FloatBuffer.wrap(inp.data), new long[]{1, 3, YOLO_SIZE, YOLO_SIZE});
+             OrtSession.Result result = generalYoloSession.run(Collections.singletonMap(generalYoloInputName, inputTensor))) {
+            float[][][] out = (float[][][]) result.get(0).getValue(); // [1, 84, 8400]
+            float[][] rows = out[0];
+            int numClasses = rows.length - 4;
+            int numAnchors = rows[0].length;
+            float minSide = Math.max(20f, Math.min(inp.origW, inp.origH) * 0.025f);
+
+            for (int i = 0; i < numAnchors; i++) {
+                int bestCls = -1;
+                float bestConf = confThresh;
+                for (int c = 0; c < numClasses; c++) {
+                    float sc = rows[4 + c][i];
+                    if (sc >= bestConf) {
+                        bestConf = sc;
+                        bestCls = c;
+                    }
+                }
+                if (bestCls < 0 || isIgnoredGeneralClass(bestCls)) continue;
+
+                float cx = rows[0][i];
+                float cy = rows[1][i];
+                float bw = rows[2][i];
+                float bh = rows[3][i];
+
+                float x1 = (cx - bw * 0.5f - inp.padX) / inp.scale;
+                float y1 = (cy - bh * 0.5f - inp.padY) / inp.scale;
+                float x2 = (cx + bw * 0.5f - inp.padX) / inp.scale;
+                float y2 = (cy + bh * 0.5f - inp.padY) / inp.scale;
+
+                x1 = Math.max(0f, Math.min(inp.origW - 1f, x1));
+                y1 = Math.max(0f, Math.min(inp.origH - 1f, y1));
+                x2 = Math.max(0f, Math.min(inp.origW, x2));
+                y2 = Math.max(0f, Math.min(inp.origH, y2));
+
+                if ((x2 - x1) < minSide || (y2 - y1) < minSide) continue;
+                candidates.add(new ProductBox(x1, y1, x2, y2, bestConf));
+            }
+        }
+
+        return nmsAndSortBoxes(candidates, iouThresh, maxBoxes, inp.origW, inp.origH, true);
+    }
+
+    public List<ProductBox> mergeAndSortBoxes(
+            List<ProductBox> primary,
+            List<ProductBox> secondary,
+            float iouThresh,
+            int maxBoxes,
+            int origW,
+            int origH
+    ) {
+        List<ProductBox> combined = new ArrayList<>();
+        if (primary != null) combined.addAll(primary);
+        if (secondary != null) combined.addAll(secondary);
+        return nmsAndSortBoxes(combined, iouThresh, maxBoxes, origW, origH, true);
+    }
+
+    private List<ProductBox> nmsAndSortBoxes(
+            List<ProductBox> candidates,
+            float iouThresh,
+            int maxBoxes,
+            int origW,
+            int origH,
+            boolean dropGiantContainer
+    ) {
         Collections.sort(candidates, (a, b) -> Float.compare(b.confidence, a.confidence));
         List<ProductBox> kept = new ArrayList<>();
         for (ProductBox box : candidates) {
@@ -266,7 +390,22 @@ public class OnnxVisionEngine {
             }
         }
 
-        // 按货架阅读顺序排序：先按行（Y 中心分桶），同行内从左到右
+        // 若存在多个有效目标，剔除占满整张图 (>82% 面积) 的背景大框
+        if (dropGiantContainer && kept.size() >= 2) {
+            float imgArea = Math.max(1f, (float) origW * origH);
+            List<ProductBox> filtered = new ArrayList<>(kept.size());
+            for (ProductBox b : kept) {
+                float area = (b.x2 - b.x1) * (b.y2 - b.y1);
+                if (area / imgArea <= 0.82f) {
+                    filtered.add(b);
+                }
+            }
+            if (!filtered.isEmpty()) {
+                kept = filtered;
+            }
+        }
+
+        // 按货架/画面阅读顺序排序：先按行（Y 中心分桶），同行内从左到右
         final float rowBucket = Math.max(40f, origH * 0.12f);
         Collections.sort(kept, (a, b) -> {
             int rowA = (int) (((a.y1 + a.y2) * 0.5f) / rowBucket);
@@ -575,9 +714,11 @@ public class OnnxVisionEngine {
 
     public synchronized void close() {
         try { if (yoloSession != null) yoloSession.close(); } catch (Exception ignored) {}
+        try { if (generalYoloSession != null) generalYoloSession.close(); } catch (Exception ignored) {}
         try { if (detSession != null) detSession.close(); } catch (Exception ignored) {}
         try { if (recSession != null) recSession.close(); } catch (Exception ignored) {}
         yoloSession = null;
+        generalYoloSession = null;
         detSession = null;
         recSession = null;
     }
