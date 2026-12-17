@@ -776,9 +776,21 @@ public class LocalVlmEngine {
                 while ((n = is.read(buf)) > 0) baos.write(buf, 0, n);
             }
             JSONObject obj = new JSONObject(baos.toString("UTF-8"));
+            boolean modified = false;
             String emb = obj.optString("embedding_file", "");
             if (!emb.isEmpty() && !new File(dir, emb).exists()) {
                 obj.remove("embedding_file");
+                modified = true;
+            }
+            JSONObject jinja = obj.optJSONObject("jinja");
+            if (jinja != null) {
+                JSONObject ctx = jinja.optJSONObject("context");
+                if (ctx != null && ctx.optBoolean("enable_thinking", false)) {
+                    ctx.put("enable_thinking", false);
+                    modified = true;
+                }
+            }
+            if (modified) {
                 try (FileOutputStream fos = new FileOutputStream(cfgFile)) {
                     fos.write(obj.toString(2).getBytes(StandardCharsets.UTF_8));
                 }
@@ -799,6 +811,8 @@ public class LocalVlmEngine {
         if (modelDir == null) {
             throw new IllegalStateException("模型尚未下载完成，请先在「设置」中下载");
         }
+
+        sanitizeConfigJson(modelDir);
 
         File cfgFile = new File(modelDir, "config.json");
         File tmpDir = new File(context.getCacheDir(), "mnn_vlm_tmp");

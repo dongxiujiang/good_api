@@ -77,6 +77,7 @@ Java_fun_dongxiu_store_LocalVlmEngine_nativeLoadModel(
             << "\"topK\":20,"
             << "\"penalty\":1.05,"
             << "\"max_new_tokens\":2048,"
+            << "\"jinja\":{\"context\":{\"enable_thinking\":false}},"
             << "\"mllm\":{\"backend_type\":\"cpu\",\"thread_num\":" << threads
             << ",\"precision\":\"low\",\"memory\":\"low\"}"
             << "}";

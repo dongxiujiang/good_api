@@ -1022,14 +1022,17 @@ async function runLocalVlmWholeImageAnalysis(explicitModelId = '') {
           selected: !duplicate && Boolean(it.name),
         };
       });
-      if (mapped.length > 0) {
+      if (!res.vlmApplied) {
+        const preview = res.rawPreview ? `（返回片段：${res.rawPreview}）` : '';
+        showToast(`离线大模型输出未命中格式，已保留原始框选结果${preview}`, 'info', 4200);
+      } else if (mapped.length > 0) {
         items.value = mapped;
         activeIndex.value = mapped[0]?.index || 0;
         flushSaveDraft();
         const sec = res.elapsedMs ? `（${(res.elapsedMs / 1000).toFixed(1)}s）` : '';
         showToast(`${res.model} 精修完成：保留 ${mapped.length} 件商品${sec}`, 'success');
       } else {
-        showToast('离线大模型未返回有效精修结果，已保留高清框选与识字结果', 'info', 3000);
+        showToast('离线大模型判断画面中无待上架商品，已保留原始框选供手动核对', 'info', 3400);
       }
     } else {
       const compressed = await compressDataUrl(photoPreview.value, 1024, 0.86);

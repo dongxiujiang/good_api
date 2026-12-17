@@ -1003,7 +1003,9 @@ function parseVlmJsonWithRescue(rawText) {
       if (depth === 0 && objStart >= 0) {
         try {
           const parsed = JSON.parse(body.slice(objStart, i + 1));
-          if (parsed && typeof parsed === 'object' && parsed.name) rescued.push(parsed);
+          if (parsed && typeof parsed === 'object' && (parsed.name || parsed.i != null || parsed.index != null)) {
+            rescued.push(parsed);
+          }
         } catch {}
         objStart = -1;
       }
@@ -1119,20 +1121,31 @@ ${catHint}
 只返回严格 JSON，不要解释或 markdown，不要输出坐标：
 {"items":[{"i":1,"ok":true,"name":"商品名","cat":"饮料","spec":"500ml"},{"i":2,"ok":false}]}`;
 
-  const promptPrefix = modelId === 'qwen3.5-9b' ? '/no_think\n' : '';
   const rawRes = await LocalVision.analyzeImageWithVlm({
     imageBase64: annotatedUrl,
     modelId,
-    prompt: promptPrefix + prompt,
+    prompt,
     maxTokens: 1024,
   });
 
-  const parsed = parseVlmJsonWithRescue(rawRes?.rawText || '');
+  const rawText = String(rawRes?.rawText || '');
+  const parsed = parseVlmJsonWithRescue(rawText);
   const vlmList = Array.isArray(parsed?.items) ? parsed.items : [];
   const byIdx = new Map();
   for (const row of vlmList) {
     const idx = Number(row?.i ?? row?.index);
     if (Number.isFinite(idx) && idx > 0) byIdx.set(idx, row);
+  }
+
+  if (byIdx.size === 0) {
+    return {
+      model: `离线三合一 · ${formatVlmShortName(modelId)}（未生效）`,
+      elapsedMs: Number(rawRes?.elapsedMs || 0),
+      refinedCount: 0,
+      vlmApplied: false,
+      rawPreview: rawText.replace(/\s+/g, ' ').trim().slice(0, 80),
+      items: [],
+    };
   }
 
   const seenNames = new Set();
@@ -1157,10 +1170,15 @@ ${catHint}
     const specs = specVal
       ? [{ key: '规格', value: specVal }]
       : (Array.isArray(orig.specs) ? orig.specs : []);
+    const origCands = Array.isArray(orig.candidates) ? orig.candidates : [];
+    const mergedCands = rawName
+      ? [rawName, ...origCands.filter((c) => c && c !== rawName)].slice(0, 6)
+      : origCands;
 
     refined.push({
       ...orig,
       name: rawName || orig.name || '',
+      candidates: mergedCands,
       rawCategory: rawCat,
       specs,
     });
@@ -1170,6 +1188,8 @@ ${catHint}
     model: `离线三合一 · ${formatVlmShortName(modelId)}`,
     elapsedMs: Number(rawRes?.elapsedMs || 0),
     refinedCount: byIdx.size,
+    vlmApplied: true,
+    rawPreview: '',
     items: refined,
   };
 }
