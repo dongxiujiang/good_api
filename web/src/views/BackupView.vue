@@ -16,7 +16,23 @@
     <div class="card section-card">
       <div class="row-between">
         <h3>AI 识别模式与离线大模型</h3>
-        <span class="muted-sm">魔搭国内高速源 · 支持断点续传</span>
+        <span class="muted-sm">魔搭国内源 · 6线程加速 · 断点续传</span>
+      </div>
+
+      <!-- 模型存储目录（卸载不删 / 重装自动检测） -->
+      <div v-if="isNativeApp" class="vlm-storage-bar">
+        <template v-if="vlmStatus.persistentStorageGranted">
+          <span class="vlm-storage-ok">✓ 卸载保留目录已就绪：<code>Download/DongxiuStore/vlm_models</code>（卸载重装不丢模型）</span>
+          <button type="button" class="btn-sm" @click="onScanLocalModels">重新扫描</button>
+        </template>
+        <template v-else>
+          <span class="vlm-storage-warn">
+            建议开启「所有文件访问权限」，模型将存到公共目录 <code>Download/DongxiuStore/vlm_models</code>，卸载重装自动识别免重下。
+          </span>
+          <button type="button" class="btn-sm btn-primary" @click="onEnablePersistentStorage">
+            开启卸载保留 &amp; 扫描已有模型
+          </button>
+        </template>
       </div>
 
       <div class="vlm-section-label" style="margin-top: 12px">拍照默认使用</div>
@@ -70,7 +86,13 @@
               <div class="vlm-prog-fill" :style="{ width: `${vlmProgress.percent}%` }"></div>
             </div>
             <div class="vlm-prog-text">
-              <span>{{ vlmProgress.currentFile }} · {{ vlmProgress.percent }}%</span>
+              <span>
+                {{ vlmProgress.currentFile }} · {{ vlmProgress.percent }}%
+                <template v-if="vlmProgress.speedBytesPerSec > 0">
+                  · {{ formatSpeed(vlmProgress.speedBytesPerSec) }}
+                  <template v-if="vlmProgress.threads > 1">（{{ vlmProgress.threads }}线程）</template>
+                </template>
+              </span>
               <button type="button" class="btn-sm" @click="onCancelVlmDownload">取消</button>
             </div>
           </div>
@@ -219,8 +241,9 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, onMounted } from 'vue';
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue';
 import { Capacitor } from '@capacitor/core';
+import { App as CapApp } from '@capacitor/app';
 import {
   store,
   refreshServerState,
@@ -239,6 +262,7 @@ import {
   downloadVlmModel,
   cancelVlmDownload,
   deleteVlmModel,
+  requestPersistentModelStorage,
 } from '../utils/localVision.js';
 
 const isNativeApp = Capacitor.isNativePlatform();
@@ -248,6 +272,8 @@ const vlmStatus = ref({
   downloading: false,
   activeDownloadModelId: '',
   loadedModelId: '',
+  persistentStorageGranted: false,
+  modelStorageDir: '',
   models: [],
 });
 const vlmProgress = ref({
@@ -255,7 +281,17 @@ const vlmProgress = ref({
   modelId: '',
   percent: 0,
   currentFile: '',
+  speedBytesPerSec: 0,
+  threads: 6,
 });
+let appStateHandle = null;
+
+function formatSpeed(bps) {
+  const n = Number(bps) || 0;
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB/s`;
+  if (n >= 1024) return `${(n / 1024).toFixed(0)} KB/s`;
+  return `${n} B/s`;
+}
 
 const downloadedVlmShort = computed(() => {
   const list = vlmStatus.value.models || [];
@@ -295,9 +331,40 @@ function selectPreferredVlm(modelId) {
   showToast(`已设为默认离线模型：${modelId === 'qwen3-vl-4b' ? 'Qwen3-VL-4B' : 'Qwen3-VL-2B'}`, 'success');
 }
 
+async function onScanLocalModels() {
+  await refreshVlmStatus();
+  const ready = (vlmStatus.value.models || []).filter((m) => m.downloaded);
+  if (ready.length > 0) {
+    showToast(`已检测到本地离线模型：${ready.map((m) => m.id === 'qwen3-vl-4b' ? '4B' : '2B').join(' / ')}`, 'success');
+  } else {
+    showToast('暂未扫描到已下载的离线模型', 'info');
+  }
+}
+
+async function onEnablePersistentStorage() {
+  const res = await requestPersistentModelStorage();
+  if (res?.granted) {
+    await onScanLocalModels();
+  } else if (res?.openedSettings) {
+    showToast('请在系统页面开启「允许管理所有文件」后返回本页，将自动识别已有模型', 'info', 4000);
+  } else {
+    showToast('当前系统无需额外授权', 'info');
+    await refreshVlmStatus();
+  }
+}
+
 async function onDownloadVlmModel(modelId) {
   if (vlmProgress.value.active) return;
-  vlmProgress.value = { active: true, modelId, percent: 0, currentFile: '正在连接魔搭下载源...' };
+  if (isNativeApp && !vlmStatus.value.persistentStorageGranted) {
+    const goGrant = window.confirm(
+      '尚未开启「卸载不删模型」公共目录权限。\n\n点「确定」去开启（推荐，模型存在 Download/DongxiuStore，以后卸载重装无需重下）；\n点「取消」直接下载到应用内部目录。'
+    );
+    if (goGrant) {
+      await onEnablePersistentStorage();
+      return;
+    }
+  }
+  vlmProgress.value = { active: true, modelId, percent: 0, currentFile: '正在连接魔搭下载源...', speedBytesPerSec: 0, threads: 6 };
   try {
     const st = await downloadVlmModel(modelId, (ev) => {
       if (ev?.status === 'completed' || ev?.status === 'cancelled' || ev?.status === 'error') {
@@ -308,6 +375,8 @@ async function onDownloadVlmModel(modelId) {
           modelId: ev?.modelId || modelId,
           percent: Number(ev?.percent || 0),
           currentFile: ev?.currentFile || '下载中...',
+          speedBytesPerSec: Number(ev?.speedBytesPerSec || 0),
+          threads: Number(ev?.threads || 6),
         };
       }
     });
@@ -346,6 +415,22 @@ function onCheckUpdate() {
 
 onMounted(() => {
   refreshVlmStatus();
+  if (isNativeApp) {
+    CapApp.addListener('appStateChange', ({ isActive }) => {
+      if (isActive) refreshVlmStatus();
+    })
+      .then((h) => {
+        appStateHandle = h;
+      })
+      .catch(() => {});
+  }
+});
+
+onBeforeUnmount(() => {
+  if (appStateHandle) {
+    appStateHandle.remove?.();
+    appStateHandle = null;
+  }
 });
 
 const apiBaseInput = ref(store.apiBase);
@@ -480,6 +565,25 @@ async function onImportJson(e) {
   background: #059669;
   color: #fff;
   font-weight: 600;
+}
+.vlm-storage-bar {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.vlm-storage-ok {
+  color: #15803d;
+}
+.vlm-storage-warn {
+  color: #92400e;
 }
 .vlm-warn-tip {
   background: #fef3c7;

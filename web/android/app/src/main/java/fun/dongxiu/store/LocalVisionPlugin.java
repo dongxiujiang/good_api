@@ -1,8 +1,13 @@
 package fun.dongxiu.store;
 
+import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Rect;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+import android.provider.Settings;
 import android.util.Base64;
 
 import com.getcapacitor.JSArray;
@@ -344,12 +349,49 @@ public class LocalVisionPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void requestPersistentStorage(PluginCall call) {
+        try {
+            LocalVlmEngine engine = ensureVlmEngine();
+            if (engine.hasPersistentStorageAccess()) {
+                JSObject res = new JSObject();
+                res.put("granted", true);
+                res.put("openedSettings", false);
+                call.resolve(res);
+                return;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
+                intent.setData(Uri.parse("package:" + getContext().getPackageName()));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                try {
+                    getContext().startActivity(intent);
+                } catch (Exception e) {
+                    Intent fallback = new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION);
+                    fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    getContext().startActivity(fallback);
+                }
+                JSObject res = new JSObject();
+                res.put("granted", false);
+                res.put("openedSettings", true);
+                call.resolve(res);
+                return;
+            }
+            JSObject res = new JSObject();
+            res.put("granted", false);
+            res.put("openedSettings", false);
+            call.resolve(res);
+        } catch (Exception e) {
+            call.reject("打开文件存储授权失败: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
     public void downloadVlmModel(PluginCall call) {
         String modelId = call.getString("modelId", "qwen3-vl-4b");
         vlmDownloadExecutor.execute(() -> {
             try {
                 LocalVlmEngine engine = ensureVlmEngine();
-                engine.downloadModel(modelId, (id, done, total, percent, currentFile, status) -> {
+                engine.downloadModel(modelId, (id, done, total, percent, currentFile, status, speedBytesPerSec, threads) -> {
                     JSObject ev = new JSObject();
                     ev.put("modelId", id);
                     ev.put("downloadedBytes", done);
@@ -357,6 +399,8 @@ public class LocalVisionPlugin extends Plugin {
                     ev.put("percent", percent);
                     ev.put("currentFile", currentFile);
                     ev.put("status", status);
+                    ev.put("speedBytesPerSec", speedBytesPerSec);
+                    ev.put("threads", threads);
                     notifyListeners("vlmDownloadProgress", ev);
                 });
                 call.resolve(engine.getStatus());

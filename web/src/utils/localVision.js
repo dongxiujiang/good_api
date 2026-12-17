@@ -905,6 +905,15 @@ export async function cancelVlmDownload() {
   await LocalVision.cancelVlmDownload();
 }
 
+export async function requestPersistentModelStorage() {
+  if (!Capacitor.isNativePlatform()) return { granted: false, openedSettings: false };
+  try {
+    return await LocalVision.requestPersistentStorage();
+  } catch {
+    return { granted: false, openedSettings: false };
+  }
+}
+
 export async function deleteVlmModel(modelId) {
   if (!Capacitor.isNativePlatform()) return null;
   return await LocalVision.deleteVlmModel({ modelId });

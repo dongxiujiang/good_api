@@ -1,8 +1,14 @@
 package fun.dongxiu.store;
 
+import android.Manifest;
 import android.content.Context;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
+import android.os.Build;
+import android.os.Environment;
 import android.util.Log;
+
+import androidx.core.content.ContextCompat;
 
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -11,10 +17,14 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.FileReader;
 import java.io.InputStream;
+import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
@@ -24,14 +34,22 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * 端侧视觉大模型（MNN-LLM）管理与推理引擎。
- * 支持从魔搭（ModelScope）国内源按需下载 Qwen3-VL-2B / Qwen3-VL-4B，并在本地完全离线运行多模态识别。
+ * - 默认优先存放在公共目录 Download/DongxiuStore/vlm_models（卸载软件不删除，重装自动检测复用）
+ * - 大权重文件采用 6 线程分片并发加速下载，支持完整断点续传与实时网速回报
  */
 public class LocalVlmEngine {
     private static final String TAG = "LocalVlmEngine";
+    private static final int DOWNLOAD_THREADS = 6;
+    private static final long MULTITHREAD_THRESHOLD = 4L * 1024L * 1024L; // >= 4MB 启用多线程
 
     private static volatile boolean nativeReady = false;
     private static volatile String nativeLoadError = null;
@@ -52,7 +70,16 @@ public class LocalVlmEngine {
     }
 
     public interface ProgressListener {
-        void onProgress(String modelId, long downloadedBytes, long totalBytes, int percent, String currentFile, String status);
+        void onProgress(
+                String modelId,
+                long downloadedBytes,
+                long totalBytes,
+                int percent,
+                String currentFile,
+                String status,
+                long speedBytesPerSec,
+                int threads
+        );
     }
 
     public static class ModelSpec {
@@ -126,25 +153,77 @@ public class LocalVlmEngine {
         return nativeLoadError;
     }
 
-    private File getModelDir(String modelId) {
-        return new File(new File(context.getFilesDir(), "vlm_models"), modelId);
+    public boolean hasPersistentStorageAccess() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return Environment.isExternalStorageManager();
+        }
+        return ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                == PackageManager.PERMISSION_GRANTED;
     }
 
-    private File getReadyMarker(String modelId) {
-        return new File(getModelDir(modelId), ".ready");
+    public File getSharedModelsRoot() {
+        File dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+        return new File(new File(dl, "DongxiuStore"), "vlm_models");
+    }
+
+    private File getPrivateModelsRoot() {
+        return new File(context.getFilesDir(), "vlm_models");
+    }
+
+    private File getSharedModelDir(String modelId) {
+        return new File(getSharedModelsRoot(), modelId);
+    }
+
+    private File getPrivateModelDir(String modelId) {
+        return new File(getPrivateModelsRoot(), modelId);
+    }
+
+    private File getDownloadModelDir(String modelId) {
+        if (hasPersistentStorageAccess()) {
+            File shared = getSharedModelDir(modelId);
+            if (shared.exists() || shared.mkdirs()) {
+                return shared;
+            }
+        }
+        return getPrivateModelDir(modelId);
+    }
+
+    private boolean isModelDirComplete(File dir) {
+        if (dir == null || !dir.isDirectory() || !dir.canRead()) return false;
+        File cfg = new File(dir, "config.json");
+        File llm = new File(dir, "llm.mnn");
+        File tok = new File(dir, "tokenizer.txt");
+        File vis = new File(dir, "visual.mnn");
+        File w1 = new File(dir, "llm.mnn.weight");
+        File w2 = new File(dir, "visual.mnn.weight");
+        if (!cfg.exists() || !llm.exists() || !tok.exists() || !vis.exists()) return false;
+        if (!w1.exists() || w1.length() < 100_000_000L) return false;
+        if (!w2.exists() || w2.length() < 50_000_000L) return false;
+        // 若仍有未完成的 .part 或 .chunks，说明尚未下完
+        File[] children = dir.listFiles();
+        if (children != null) {
+            for (File f : children) {
+                String n = f.getName();
+                if (n.endsWith(".part") || n.endsWith(".chunks")) return false;
+            }
+        }
+        return true;
+    }
+
+    private File resolveExistingModelDir(String modelId) {
+        File shared = getSharedModelDir(modelId);
+        if (isModelDirComplete(shared)) return shared;
+        File priv = getPrivateModelDir(modelId);
+        if (isModelDirComplete(priv)) return priv;
+        return null;
     }
 
     public boolean isModelDownloaded(String modelId) {
-        File dir = getModelDir(modelId);
-        File marker = getReadyMarker(modelId);
-        File cfg = new File(dir, "config.json");
-        File w1 = new File(dir, "llm.mnn.weight");
-        File w2 = new File(dir, "visual.mnn.weight");
-        return marker.exists() && cfg.exists() && w1.exists() && w1.length() > 100_000_000L && w2.exists() && w2.length() > 50_000_000L;
+        return resolveExistingModelDir(modelId) != null;
     }
 
     private long getDirSize(File dir) {
-        if (!dir.exists()) return 0L;
+        if (dir == null || !dir.exists()) return 0L;
         long total = 0L;
         File[] files = dir.listFiles();
         if (files == null) return 0L;
@@ -157,16 +236,28 @@ public class LocalVlmEngine {
 
     public JSObject getStatus() {
         JSObject res = new JSObject();
+        boolean persistentGranted = hasPersistentStorageAccess();
         res.put("nativeReady", nativeReady);
         if (nativeLoadError != null) res.put("nativeLoadError", nativeLoadError);
         res.put("downloading", downloading.get());
         res.put("activeDownloadModelId", activeDownloadModelId != null ? activeDownloadModelId : "");
         res.put("loadedModelId", loadedModelId != null ? loadedModelId : "");
+        res.put("persistentStorageGranted", persistentGranted);
+        res.put("modelStorageDir", persistentGranted
+                ? getSharedModelsRoot().getAbsolutePath()
+                : getPrivateModelsRoot().getAbsolutePath());
+        res.put("sharedStorageDir", getSharedModelsRoot().getAbsolutePath());
 
         JSArray list = new JSArray();
         for (ModelSpec spec : MODELS.values()) {
             JSObject item = new JSObject();
-            boolean ready = isModelDownloaded(spec.id);
+            File existingDir = resolveExistingModelDir(spec.id);
+            boolean ready = existingDir != null;
+            boolean isPersistent = ready && existingDir.getAbsolutePath().startsWith(getSharedModelsRoot().getAbsolutePath());
+            long sizeBytes = ready
+                    ? getDirSize(existingDir)
+                    : Math.max(getDirSize(getSharedModelDir(spec.id)), getDirSize(getPrivateModelDir(spec.id)));
+
             item.put("id", spec.id);
             item.put("name", spec.name);
             item.put("repo", spec.repo);
@@ -174,7 +265,9 @@ public class LocalVlmEngine {
             item.put("recommendTag", spec.recommendTag);
             item.put("approxBytes", spec.approxBytes);
             item.put("downloaded", ready);
-            item.put("diskBytes", getDirSize(getModelDir(spec.id)));
+            item.put("persistent", isPersistent);
+            item.put("storagePath", ready ? existingDir.getAbsolutePath() : "");
+            item.put("diskBytes", sizeBytes);
             list.put(item);
         }
         res.put("models", list);
@@ -190,12 +283,13 @@ public class LocalVlmEngine {
         if (modelId.equals(loadedModelId)) {
             releaseModel();
         }
-        File dir = getModelDir(modelId);
-        return deleteRecursive(dir);
+        boolean ok1 = deleteRecursive(getSharedModelDir(modelId));
+        boolean ok2 = deleteRecursive(getPrivateModelDir(modelId));
+        return ok1 || ok2;
     }
 
     private boolean deleteRecursive(File f) {
-        if (!f.exists()) return true;
+        if (f == null || !f.exists()) return true;
         if (f.isDirectory()) {
             File[] children = f.listFiles();
             if (children != null) {
@@ -214,15 +308,76 @@ public class LocalVlmEngine {
         }
     }
 
+    private static class ProbeResult {
+        final String finalUrl;
+        final long totalSize;
+        final boolean rangeSupported;
+        ProbeResult(String finalUrl, long totalSize, boolean rangeSupported) {
+            this.finalUrl = finalUrl;
+            this.totalSize = totalSize;
+            this.rangeSupported = rangeSupported;
+        }
+    }
+
+    private HttpURLConnection openConnectionWithRedirects(String urlStr, String rangeHeader) throws Exception {
+        String current = urlStr;
+        for (int hops = 0; hops < 6; hops++) {
+            HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(20000);
+            conn.setReadTimeout(30000);
+            conn.setRequestProperty("User-Agent", "DongxiuStore/2.2");
+            conn.setRequestProperty("Accept-Encoding", "identity");
+            if (rangeHeader != null && !rangeHeader.isEmpty()) {
+                conn.setRequestProperty("Range", rangeHeader);
+            }
+            int code = conn.getResponseCode();
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                String loc = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (loc == null || loc.isEmpty()) {
+                    throw new IllegalStateException("重定向缺少 Location");
+                }
+                current = new URL(new URL(current), loc).toString();
+                continue;
+            }
+            return conn;
+        }
+        throw new IllegalStateException("重定向次数过多");
+    }
+
+    private ProbeResult probeRangeSupport(String fileUrl, long knownSize) {
+        HttpURLConnection conn = null;
+        try {
+            conn = openConnectionWithRedirects(fileUrl, "bytes=0-0");
+            int code = conn.getResponseCode();
+            String finalUrl = conn.getURL().toString();
+            if (code == 206) {
+                long total = knownSize;
+                String cr = conn.getHeaderField("Content-Range");
+                if (cr != null && cr.contains("/")) {
+                    try {
+                        total = Long.parseLong(cr.substring(cr.lastIndexOf('/') + 1).trim());
+                    } catch (Exception ignored) {}
+                }
+                return new ProbeResult(finalUrl, total, total >= MULTITHREAD_THRESHOLD);
+            }
+            long cl = knownSize > 0 ? knownSize : conn.getContentLengthLong();
+            return new ProbeResult(finalUrl, cl, false);
+        } catch (Exception e) {
+            Log.w(TAG, "Range probe failed, fallback to single-thread", e);
+            return new ProbeResult(fileUrl, knownSize, false);
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
     private List<RemoteFile> fetchModelScopeFiles(String repo) {
         List<RemoteFile> list = new ArrayList<>();
         HttpURLConnection conn = null;
         try {
             String apiUrl = "https://modelscope.cn/api/v1/models/" + repo + "/repo/files?Revision=master&Recursive=True";
-            conn = (HttpURLConnection) new URL(apiUrl).openConnection();
-            conn.setConnectTimeout(15000);
-            conn.setReadTimeout(20000);
-            conn.setRequestProperty("User-Agent", "DongxiuStore/2.2");
+            conn = openConnectionWithRedirects(apiUrl, null);
             if (conn.getResponseCode() == 200) {
                 ByteArrayOutputStream baos = new ByteArrayOutputStream();
                 try (InputStream is = conn.getInputStream()) {
@@ -258,6 +413,231 @@ public class LocalVlmEngine {
         return list;
     }
 
+    private long[][] loadOrInitChunks(File partFile, File chunksFile, long fileSize, int numThreads) throws Exception {
+        long[][] chunks = new long[numThreads][3]; // [start, end, current]
+        if (partFile.exists() && partFile.length() == fileSize && chunksFile.exists()) {
+            try (BufferedReader br = new BufferedReader(new FileReader(chunksFile))) {
+                String header = br.readLine();
+                if (header != null && header.trim().equals(fileSize + ":" + numThreads)) {
+                    boolean valid = true;
+                    for (int i = 0; i < numThreads; i++) {
+                        String line = br.readLine();
+                        if (line == null) { valid = false; break; }
+                        String[] parts = line.trim().split(",");
+                        if (parts.length != 3) { valid = false; break; }
+                        long s = Long.parseLong(parts[0]);
+                        long e = Long.parseLong(parts[1]);
+                        long c = Long.parseLong(parts[2]);
+                        if (c < s || c > e + 1) { valid = false; break; }
+                        chunks[i][0] = s;
+                        chunks[i][1] = e;
+                        chunks[i][2] = c;
+                    }
+                    if (valid) return chunks;
+                }
+            } catch (Exception ignored) {}
+        }
+
+        try (RandomAccessFile raf = new RandomAccessFile(partFile, "rw")) {
+            raf.setLength(fileSize);
+        }
+        long chunkSize = fileSize / numThreads;
+        for (int i = 0; i < numThreads; i++) {
+            long start = i * chunkSize;
+            long end = (i == numThreads - 1) ? (fileSize - 1) : ((i + 1) * chunkSize - 1);
+            chunks[i][0] = start;
+            chunks[i][1] = end;
+            chunks[i][2] = start;
+        }
+        saveChunksState(chunksFile, fileSize, chunks);
+        return chunks;
+    }
+
+    private synchronized void saveChunksState(File chunksFile, long fileSize, long[][] chunks) {
+        try {
+            StringBuilder sb = new StringBuilder();
+            sb.append(fileSize).append(':').append(chunks.length).append('\n');
+            for (long[] c : chunks) {
+                sb.append(c[0]).append(',').append(c[1]).append(',').append(c[2]).append('\n');
+            }
+            try (FileOutputStream fos = new FileOutputStream(chunksFile, false)) {
+                fos.write(sb.toString().getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void downloadFileMultiThread(
+            String modelId,
+            String fileName,
+            String resolvedUrl,
+            long fileSize,
+            File partFile,
+            File chunksFile,
+            long baseDoneBeforeFile,
+            long modelTotalBytes,
+            ProgressListener listener
+    ) throws Exception {
+        final long[][] chunks = loadOrInitChunks(partFile, chunksFile, fileSize, DOWNLOAD_THREADS);
+        long alreadyDoneInFile = 0L;
+        for (long[] c : chunks) {
+            alreadyDoneInFile += Math.max(0L, c[2] - c[0]);
+        }
+
+        final AtomicLong fileDone = new AtomicLong(alreadyDoneInFile);
+        final AtomicLong sessionBytes = new AtomicLong(0L);
+        final long startMs = System.currentTimeMillis();
+        final AtomicLong lastEmitMs = new AtomicLong(0L);
+        final AtomicLong lastSaveMs = new AtomicLong(System.currentTimeMillis());
+        final AtomicReference<Throwable> firstError = new AtomicReference<>(null);
+
+        ExecutorService pool = Executors.newFixedThreadPool(DOWNLOAD_THREADS);
+        List<Future<?>> futures = new ArrayList<>();
+
+        try {
+            for (int idx = 0; idx < DOWNLOAD_THREADS; idx++) {
+                final int threadIdx = idx;
+                futures.add(pool.submit(() -> {
+                    long cur = chunks[threadIdx][2];
+                    long end = chunks[threadIdx][1];
+                    if (cur > end) return;
+
+                    int retries = 0;
+                    while (cur <= end && !cancelRequested.get() && firstError.get() == null) {
+                        HttpURLConnection conn = null;
+                        try {
+                            conn = openConnectionWithRedirects(resolvedUrl, "bytes=" + cur + "-" + end);
+                            int code = conn.getResponseCode();
+                            if (code != 206 && code != 200) {
+                                throw new IllegalStateException("分片下载失败（HTTP " + code + "）");
+                            }
+                            try (InputStream is = new BufferedInputStream(conn.getInputStream(), 65536);
+                                 RandomAccessFile raf = new RandomAccessFile(partFile, "rw")) {
+                                raf.seek(cur);
+                                byte[] buf = new byte[65536];
+                                int n;
+                                while ((n = is.read(buf)) > 0) {
+                                    if (cancelRequested.get() || firstError.get() != null) {
+                                        break;
+                                    }
+                                    long remain = end - cur + 1;
+                                    int toWrite = (int) Math.min(n, remain);
+                                    if (toWrite <= 0) break;
+                                    raf.write(buf, 0, toWrite);
+                                    cur += toWrite;
+                                    chunks[threadIdx][2] = cur;
+                                    long curFileDone = fileDone.addAndGet(toWrite);
+                                    long sess = sessionBytes.addAndGet(toWrite);
+
+                                    long now = System.currentTimeMillis();
+                                    long prevSave = lastSaveMs.get();
+                                    if (now - prevSave >= 2000 && lastSaveMs.compareAndSet(prevSave, now)) {
+                                        saveChunksState(chunksFile, fileSize, chunks);
+                                    }
+                                    long prevEmit = lastEmitMs.get();
+                                    if (listener != null && (now - prevEmit >= 280) && lastEmitMs.compareAndSet(prevEmit, now)) {
+                                        long totalNow = baseDoneBeforeFile + curFileDone;
+                                        int pct = (int) Math.min(99, (totalNow * 100L) / Math.max(1L, modelTotalBytes));
+                                        long elapsed = Math.max(200L, now - startMs);
+                                        long speed = (sess * 1000L) / elapsed;
+                                        listener.onProgress(modelId, totalNow, modelTotalBytes, pct, fileName, "downloading", speed, DOWNLOAD_THREADS);
+                                    }
+                                    if (cur > end) break;
+                                }
+                            }
+                            retries = 0;
+                        } catch (Throwable t) {
+                            if (cancelRequested.get()) return;
+                            retries++;
+                            if (retries > 3) {
+                                firstError.compareAndSet(null, t);
+                                return;
+                            }
+                            try { Thread.sleep(600L * retries); } catch (InterruptedException ignored) { return; }
+                        } finally {
+                            if (conn != null) conn.disconnect();
+                            chunks[threadIdx][2] = cur;
+                        }
+                    }
+                }));
+            }
+
+            for (Future<?> f : futures) {
+                try {
+                    f.get();
+                } catch (Exception ignored) {}
+            }
+        } finally {
+            pool.shutdownNow();
+            saveChunksState(chunksFile, fileSize, chunks);
+        }
+
+        if (cancelRequested.get()) {
+            throw new InterruptedException("已取消下载");
+        }
+        Throwable err = firstError.get();
+        if (err != null) {
+            if (err instanceof Exception) throw (Exception) err;
+            throw new RuntimeException(err);
+        }
+        if (chunksFile.exists()) chunksFile.delete();
+    }
+
+    private void downloadFileSingleThread(
+            String modelId,
+            String fileName,
+            String fileUrl,
+            long knownSize,
+            File partFile,
+            long baseDoneBeforeFile,
+            long modelTotalBytes,
+            ProgressListener listener
+    ) throws Exception {
+        long existingPart = partFile.exists() ? partFile.length() : 0L;
+        if (knownSize > 0 && existingPart > knownSize) {
+            partFile.delete();
+            existingPart = 0L;
+        }
+        HttpURLConnection conn = null;
+        try {
+            String range = existingPart > 0 ? ("bytes=" + existingPart + "-") : null;
+            conn = openConnectionWithRedirects(fileUrl, range);
+            int code = conn.getResponseCode();
+            boolean append = (code == 206 && existingPart > 0);
+            if (code != 200 && code != 206) {
+                throw new IllegalStateException("下载 " + fileName + " 失败（HTTP " + code + "）");
+            }
+            if (!append) existingPart = 0L;
+
+            long fileBaseDone = baseDoneBeforeFile + existingPart;
+            long sessionBytes = 0L;
+            long startMs = System.currentTimeMillis();
+            long lastEmitMs = 0L;
+            try (InputStream is = new BufferedInputStream(conn.getInputStream(), 65536);
+                 FileOutputStream fos = new FileOutputStream(partFile, append)) {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = is.read(buf)) > 0) {
+                    if (cancelRequested.get()) {
+                        throw new InterruptedException("已取消下载");
+                    }
+                    fos.write(buf, 0, n);
+                    fileBaseDone += n;
+                    sessionBytes += n;
+                    long now = System.currentTimeMillis();
+                    if (listener != null && (now - lastEmitMs >= 280)) {
+                        lastEmitMs = now;
+                        int pct = (int) Math.min(99, (fileBaseDone * 100L) / Math.max(1L, modelTotalBytes));
+                        long elapsed = Math.max(200L, now - startMs);
+                        long speed = (sessionBytes * 1000L) / elapsed;
+                        listener.onProgress(modelId, fileBaseDone, modelTotalBytes, pct, fileName, "downloading", speed, 1);
+                    }
+                }
+            }
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
     public void downloadModel(String modelId, ProgressListener listener) throws Exception {
         ModelSpec spec = MODELS.get(modelId);
         if (spec == null) {
@@ -270,15 +650,15 @@ public class LocalVlmEngine {
         activeDownloadModelId = modelId;
 
         try {
-            File dir = getModelDir(modelId);
+            File dir = getDownloadModelDir(modelId);
             if (!dir.exists() && !dir.mkdirs()) {
-                throw new IllegalStateException("无法创建模型目录");
+                throw new IllegalStateException("无法创建模型目录：" + dir.getAbsolutePath());
             }
-            File marker = getReadyMarker(modelId);
+            File marker = new File(dir, ".ready");
             if (marker.exists()) marker.delete();
 
             if (listener != null) {
-                listener.onProgress(modelId, 0L, spec.approxBytes, 0, "正在获取文件清单...", "fetching");
+                listener.onProgress(modelId, 0L, spec.approxBytes, 0, "正在获取文件清单...", "fetching", 0L, DOWNLOAD_THREADS);
             }
 
             List<RemoteFile> files = fetchModelScopeFiles(spec.repo);
@@ -299,77 +679,69 @@ public class LocalVlmEngine {
                     downloadedSoFar += rf.size;
                     int pct = (int) Math.min(99, (downloadedSoFar * 100L) / Math.max(1L, totalBytes));
                     if (listener != null) {
-                        listener.onProgress(modelId, downloadedSoFar, totalBytes, pct, rf.path, "downloading");
+                        listener.onProgress(modelId, downloadedSoFar, totalBytes, pct, rf.path, "downloading", 0L, DOWNLOAD_THREADS);
                     }
                     continue;
                 }
 
                 File part = new File(dir, rf.path + ".part");
-                long existingPart = part.exists() ? part.length() : 0L;
-                if (rf.size > 0 && existingPart > rf.size) {
-                    part.delete();
-                    existingPart = 0L;
-                }
-
+                File chunksFile = new File(dir, rf.path + ".chunks");
                 String encodedPath = URLEncoder.encode(rf.path, "UTF-8").replace("+", "%20").replace("%2F", "/");
                 String fileUrl = "https://modelscope.cn/models/" + spec.repo + "/resolve/master/" + encodedPath;
 
-                HttpURLConnection conn = null;
-                try {
-                    conn = (HttpURLConnection) new URL(fileUrl).openConnection();
-                    conn.setInstanceFollowRedirects(true);
-                    conn.setConnectTimeout(20000);
-                    conn.setReadTimeout(30000);
-                    conn.setRequestProperty("User-Agent", "DongxiuStore/2.2");
-                    if (existingPart > 0) {
-                        conn.setRequestProperty("Range", "bytes=" + existingPart + "-");
+                if (rf.size >= MULTITHREAD_THRESHOLD) {
+                    ProbeResult probe = probeRangeSupport(fileUrl, rf.size);
+                    if (probe.rangeSupported && probe.totalSize >= MULTITHREAD_THRESHOLD) {
+                        downloadFileMultiThread(
+                                modelId,
+                                rf.path,
+                                probe.finalUrl,
+                                probe.totalSize,
+                                part,
+                                chunksFile,
+                                downloadedSoFar,
+                                totalBytes,
+                                listener
+                        );
+                    } else {
+                        downloadFileSingleThread(
+                                modelId,
+                                rf.path,
+                                probe.finalUrl,
+                                probe.totalSize > 0 ? probe.totalSize : rf.size,
+                                part,
+                                downloadedSoFar,
+                                totalBytes,
+                                listener
+                        );
                     }
-                    int code = conn.getResponseCode();
-                    boolean append = (code == 206 && existingPart > 0);
-                    if (code != 200 && code != 206) {
-                        throw new IllegalStateException("下载 " + rf.path + " 失败（HTTP " + code + "）");
-                    }
-                    if (!append) existingPart = 0L;
-
-                    long fileBaseDone = downloadedSoFar + existingPart;
-                    long lastEmitMs = 0L;
-                    try (InputStream is = new BufferedInputStream(conn.getInputStream(), 65536);
-                         FileOutputStream fos = new FileOutputStream(part, append)) {
-                        byte[] buf = new byte[65536];
-                        int n;
-                        while ((n = is.read(buf)) > 0) {
-                            if (cancelRequested.get()) {
-                                throw new InterruptedException("已取消下载");
-                            }
-                            fos.write(buf, 0, n);
-                            fileBaseDone += n;
-                            long now = System.currentTimeMillis();
-                            if (listener != null && (now - lastEmitMs >= 250)) {
-                                lastEmitMs = now;
-                                int pct = (int) Math.min(99, (fileBaseDone * 100L) / Math.max(1L, totalBytes));
-                                listener.onProgress(modelId, fileBaseDone, totalBytes, pct, rf.path, "downloading");
-                            }
-                        }
-                    }
-
-                    if (target.exists()) target.delete();
-                    if (!part.renameTo(target)) {
-                        throw new IllegalStateException("保存模型文件失败：" + rf.path);
-                    }
-                    downloadedSoFar += (rf.size > 0 ? rf.size : target.length());
-                } finally {
-                    if (conn != null) conn.disconnect();
+                } else {
+                    downloadFileSingleThread(
+                            modelId,
+                            rf.path,
+                            fileUrl,
+                            rf.size,
+                            part,
+                            downloadedSoFar,
+                            totalBytes,
+                            listener
+                    );
                 }
+
+                if (target.exists()) target.delete();
+                if (!part.renameTo(target)) {
+                    throw new IllegalStateException("保存模型文件失败：" + rf.path);
+                }
+                downloadedSoFar += (rf.size > 0 ? rf.size : target.length());
             }
 
-            // 修复部分 ModelScope 4B config.json 引用可选但不存在的 embedding_file 字段问题
             sanitizeConfigJson(dir);
 
             try (FileOutputStream fos = new FileOutputStream(marker)) {
                 fos.write(String.valueOf(System.currentTimeMillis()).getBytes(StandardCharsets.UTF_8));
             }
             if (listener != null) {
-                listener.onProgress(modelId, totalBytes, totalBytes, 100, "下载完成", "completed");
+                listener.onProgress(modelId, totalBytes, totalBytes, 100, "下载完成", "completed", 0L, DOWNLOAD_THREADS);
             }
         } finally {
             downloading.set(false);
@@ -382,7 +754,7 @@ public class LocalVlmEngine {
             File cfgFile = new File(dir, "config.json");
             if (!cfgFile.exists()) return;
             ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            try (InputStream is = new BufferedInputStream(new java.io.FileInputStream(cfgFile))) {
+            try (InputStream is = new BufferedInputStream(new FileInputStream(cfgFile))) {
                 byte[] buf = new byte[4096];
                 int n;
                 while ((n = is.read(buf)) > 0) baos.write(buf, 0, n);
@@ -407,11 +779,11 @@ public class LocalVlmEngine {
         if (!MODELS.containsKey(modelId)) {
             throw new IllegalArgumentException("未知模型：" + modelId);
         }
-        if (!isModelDownloaded(modelId)) {
-            throw new IllegalStateException("模型尚未下载完成，请先在「离线大模型管理」中下载");
+        File modelDir = resolveExistingModelDir(modelId);
+        if (modelDir == null) {
+            throw new IllegalStateException("模型尚未下载完成，请先在「设置」中下载");
         }
 
-        File modelDir = getModelDir(modelId);
         File cfgFile = new File(modelDir, "config.json");
         File tmpDir = new File(context.getCacheDir(), "mnn_vlm_tmp");
         if (!tmpDir.exists()) tmpDir.mkdirs();
@@ -426,7 +798,6 @@ public class LocalVlmEngine {
             loadedModelId = modelId;
         }
 
-        // 将图片缩放到最长边 1024px 存入临时 JPEG 供 MNN 视觉编码器读取
         File imgFile = new File(tmpDir, "input.jpg");
         int w = bitmap.getWidth();
         int h = bitmap.getHeight();
