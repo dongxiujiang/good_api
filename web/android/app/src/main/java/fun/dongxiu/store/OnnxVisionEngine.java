@@ -703,11 +703,11 @@ public class OnnxVisionEngine {
 
     public synchronized void close() {
         try { if (yoloSession != null) yoloSession.close(); } catch (Exception ignored) {}
-        try { if (generalYoloSession != null) generalYoloSession.close(); } catch (Exception ignored) {}
+        try { if (shituRecSession != null) shituRecSession.close(); } catch (Exception ignored) {}
         try { if (detSession != null) detSession.close(); } catch (Exception ignored) {}
         try { if (recSession != null) recSession.close(); } catch (Exception ignored) {}
         yoloSession = null;
-        generalYoloSession = null;
+        shituRecSession = null;
         detSession = null;
         recSession = null;
     }

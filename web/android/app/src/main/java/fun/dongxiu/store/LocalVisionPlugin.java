@@ -427,7 +427,7 @@ public class LocalVisionPlugin extends Plugin {
         String imageBase64 = call.getString("imageBase64", "");
         String modelId = call.getString("modelId", "qwen3-vl-4b");
         String prompt = call.getString("prompt", "");
-        int maxTokens = Math.min(3072, Math.max(512, call.getInt("maxTokens", 2048)));
+        int maxTokens = Math.min(3072, Math.max(64, call.getInt("maxTokens", 2048)));
         if (imageBase64 == null || imageBase64.isEmpty()) {
             call.reject("缺少 imageBase64 参数");
             return;
@@ -465,8 +465,6 @@ public class LocalVisionPlugin extends Plugin {
             if (onnxEngine != null) onnxEngine.close();
             if (vlmEngine != null) vlmEngine.releaseModel();
             if (barcodeScanner != null) barcodeScanner.close();
-            if (imageLabeler != null) imageLabeler.close();
-            if (objectDetector != null) objectDetector.close();
         } catch (Exception ignored) {}
         executor.shutdown();
         vlmDownloadExecutor.shutdown();
