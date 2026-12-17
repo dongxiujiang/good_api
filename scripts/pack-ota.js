@@ -5,7 +5,7 @@ const path = require('path');
 
 const distDir = path.resolve(process.argv[2] || path.join(__dirname, '..', 'web', 'dist'));
 const outDir = path.resolve(process.argv[3] || path.join(__dirname, '..', 'bundled-apk'));
-const baseVersion = process.env.APP_VERSION || '2.3.0';
+const baseVersion = process.env.APP_VERSION || '2.3.1';
 const commit = (process.env.GITHUB_SHA || process.env.BUILD_COMMIT || '').slice(0, 7);
 
 if (!fs.existsSync(path.join(distDir, 'index.html'))) {
@@ -32,7 +32,7 @@ const meta = {
   sha256,
   size: buf.length,
   builtAt: new Date().toISOString(),
-  notes: process.env.OTA_NOTES || '重构离线视觉引擎：接入 PP-ShiTuV2 商品指纹向量库 + 单品高清逐件 VLM 精修，移除通用 COCO 与旧版冗余代码',
+  notes: process.env.OTA_NOTES || '修复离线大模型加载失败问题：取消对 Qwen3-VL 误注入思考参数、新增 mmap 自动回退与模型文件完整性校验，并透出真实底层报错原因',
 };
 
 fs.writeFileSync(path.join(outDir, 'ota-meta.json'), JSON.stringify(meta, null, 2), 'utf-8');

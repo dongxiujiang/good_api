@@ -1,6 +1,7 @@
 package fun.dongxiu.store;
 
 import android.Manifest;
+import android.app.ActivityManager;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
@@ -157,7 +158,7 @@ public class LocalVlmEngine {
         this.context = context.getApplicationContext();
     }
 
-    private native boolean nativeLoadModel(String configPath, String tmpDir, int threads);
+    private native String nativeLoadModel(String configPath, String tmpDir, int threads, boolean disableThinking);
     private native String nativeAnalyzeImage(String imagePath, String prompt, int maxTokens);
     private native void nativeReleaseModel();
 
@@ -207,14 +208,17 @@ public class LocalVlmEngine {
     private boolean isModelDirComplete(File dir) {
         if (dir == null || !dir.isDirectory() || !dir.canRead()) return false;
         File cfg = new File(dir, "config.json");
+        File llmCfg = new File(dir, "llm_config.json");
         File llm = new File(dir, "llm.mnn");
         File tok = new File(dir, "tokenizer.txt");
         File vis = new File(dir, "visual.mnn");
         File w1 = new File(dir, "llm.mnn.weight");
         File w2 = new File(dir, "visual.mnn.weight");
-        if (!cfg.exists() || !llm.exists() || !tok.exists() || !vis.exists()) return false;
-        if (!w1.exists() || w1.length() < 100_000_000L) return false;
-        if (!w2.exists() || w2.length() < 50_000_000L) return false;
+        if (!cfg.exists() || !cfg.canRead() || cfg.length() < 20L) return false;
+        if (!llmCfg.exists() || !llmCfg.canRead() || llmCfg.length() < 50L) return false;
+        if (!llm.exists() || !llm.canRead() || !tok.exists() || !tok.canRead() || !vis.exists() || !vis.canRead()) return false;
+        if (!w1.exists() || !w1.canRead() || w1.length() < 100_000_000L) return false;
+        if (!w2.exists() || !w2.canRead() || w2.length() < 50_000_000L) return false;
         // 若仍有未完成的 .part 或 .chunks，说明尚未下完
         File[] children = dir.listFiles();
         if (children != null) {
@@ -814,17 +818,47 @@ public class LocalVlmEngine {
 
         sanitizeConfigJson(modelDir);
 
+        String[] reqFiles = new String[]{
+                "config.json", "llm_config.json", "llm.mnn", "llm.mnn.weight",
+                "tokenizer.txt", "visual.mnn", "visual.mnn.weight"
+        };
+        for (String rf : reqFiles) {
+            File f = new File(modelDir, rf);
+            if (!f.exists() || f.length() <= 0L) {
+                throw new IllegalStateException("模型文件缺失或为空（" + rf + "），请到「设置」中删除后重新下载");
+            }
+            if (!f.canRead()) {
+                throw new IllegalStateException("无权限读取模型文件（" + rf + "），请到「设置」中开启文件存储权限");
+            }
+        }
+
         File cfgFile = new File(modelDir, "config.json");
         File tmpDir = new File(context.getCacheDir(), "mnn_vlm_tmp");
-        if (!tmpDir.exists()) tmpDir.mkdirs();
+        if (!tmpDir.exists() && !tmpDir.mkdirs()) {
+            throw new IllegalStateException("无法创建推理缓存目录：" + tmpDir.getAbsolutePath());
+        }
 
         if (!modelId.equals(loadedModelId)) {
             int cores = Runtime.getRuntime().availableProcessors();
             int threads = cores >= 8 ? 6 : Math.max(4, cores - 2);
-            boolean ok = nativeLoadModel(cfgFile.getAbsolutePath(), tmpDir.getAbsolutePath(), threads);
-            if (!ok) {
+            boolean disableThinking = modelId.startsWith("qwen3.5");
+            String loadRes = nativeLoadModel(cfgFile.getAbsolutePath(), tmpDir.getAbsolutePath(), threads, disableThinking);
+            if (!"OK".equals(loadRes)) {
                 loadedModelId = null;
-                throw new IllegalStateException("加载离线模型失败，可能是手机剩余内存不足，建议先清理后台或切换小一号模型");
+                long availMb = -1L;
+                try {
+                    ActivityManager am = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
+                    if (am != null) {
+                        ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+                        am.getMemoryInfo(mi);
+                        availMb = mi.availMem / (1024L * 1024L);
+                    }
+                } catch (Exception ignored) {}
+                String detail = (loadRes != null && !loadRes.isEmpty()) ? loadRes : "unknown";
+                throw new IllegalStateException(
+                        "加载离线模型失败 [" + detail + "]（可用内存 " + availMb + "MB，存储授权="
+                                + hasPersistentStorageAccess() + "，目录=" + modelDir.getName() + "）"
+                );
             }
             loadedModelId = modelId;
         }

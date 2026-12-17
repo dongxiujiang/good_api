@@ -1,5 +1,8 @@
 #include <jni.h>
 #include <android/log.h>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -39,68 +42,107 @@ void releaseLocked() {
 
 extern "C" {
 
-JNIEXPORT jboolean JNICALL
+JNIEXPORT jstring JNICALL
 Java_fun_dongxiu_store_LocalVlmEngine_nativeLoadModel(
         JNIEnv* env,
         jobject /* thiz */,
         jstring jConfigPath,
         jstring jTmpDir,
-        jint jThreads) {
+        jint jThreads,
+        jboolean jDisableThinking) {
     std::lock_guard<std::mutex> lock(g_mutex);
     std::string configPath = jstringToStd(env, jConfigPath);
     std::string tmpDir = jstringToStd(env, jTmpDir);
     int threads = jThreads > 0 ? jThreads : 4;
+    bool disableThinking = (jDisableThinking == JNI_TRUE);
 
     if (g_llm != nullptr && g_loaded_config == configPath) {
-        return JNI_TRUE;
+        return env->NewStringUTF("OK");
     }
 
     releaseLocked();
 
-    try {
-        LOGI("Creating MNN LLM from %s", configPath.c_str());
+    FILE* fp = std::fopen(configPath.c_str(), "rb");
+    if (fp == nullptr) {
+        std::string err = std::string("ERR:fopen(config.json) failed: ") + std::strerror(errno);
+        LOGE("%s (%s)", err.c_str(), configPath.c_str());
+        return env->NewStringUTF(err.c_str());
+    }
+    std::fclose(fp);
+
+    auto tryLoad = [&](bool useMmap, std::string& outErr) -> Llm* {
+        LOGI("Creating MNN LLM from %s (useMmap=%d, disableThinking=%d)",
+             configPath.c_str(), useMmap ? 1 : 0, disableThinking ? 1 : 0);
         Llm* llm = Llm::createLLM(configPath);
         if (llm == nullptr) {
-            LOGE("Llm::createLLM returned null");
-            return JNI_FALSE;
+            outErr = "ERR:createLLM returned null";
+            LOGE("%s", outErr.c_str());
+            return nullptr;
         }
 
         std::ostringstream cfg;
-        cfg << "{"
-            << "\"tmp_path\":\"" << tmpDir << "\","
-            << "\"use_mmap\":true,"
-            << "\"thread_num\":" << threads << ","
+        cfg << "{";
+        if (useMmap && !tmpDir.empty()) {
+            cfg << "\"tmp_path\":\"" << tmpDir << "\",\"use_mmap\":true,";
+        } else {
+            cfg << "\"use_mmap\":false,";
+        }
+        cfg << "\"thread_num\":" << threads << ","
             << "\"precision\":\"low\","
             << "\"memory\":\"low\","
             << "\"temperature\":0.1,"
             << "\"topP\":0.8,"
             << "\"topK\":20,"
             << "\"penalty\":1.05,"
-            << "\"max_new_tokens\":2048,"
-            << "\"jinja\":{\"context\":{\"enable_thinking\":false}},"
-            << "\"mllm\":{\"backend_type\":\"cpu\",\"thread_num\":" << threads
+            << "\"max_new_tokens\":2048,";
+        if (disableThinking) {
+            cfg << "\"jinja\":{\"context\":{\"enable_thinking\":false}},";
+        }
+        cfg << "\"mllm\":{\"backend_type\":\"cpu\",\"thread_num\":" << threads
             << ",\"precision\":\"low\",\"memory\":\"low\"}"
             << "}";
-        llm->set_config(cfg.str());
+
+        if (!llm->set_config(cfg.str())) {
+            outErr = "ERR:set_config failed";
+            LOGE("%s", outErr.c_str());
+            Llm::destroy(llm);
+            return nullptr;
+        }
 
         if (!llm->load()) {
-            LOGE("llm->load() failed for %s", configPath.c_str());
+            outErr = useMmap ? "ERR:llm->load(mmap=true) failed" : "ERR:llm->load(mmap=false) failed";
+            LOGE("%s for %s", outErr.c_str(), configPath.c_str());
             Llm::destroy(llm);
-            return JNI_FALSE;
+            return nullptr;
+        }
+        return llm;
+    };
+
+    try {
+        std::string err1;
+        Llm* llm = tryLoad(true, err1);
+        if (llm == nullptr) {
+            std::string err2;
+            llm = tryLoad(false, err2);
+            if (llm == nullptr) {
+                std::string combined = err1 + " | fallback: " + err2;
+                return env->NewStringUTF(combined.c_str());
+            }
         }
 
         g_llm = llm;
         g_loaded_config = configPath;
         LOGI("MNN LLM loaded successfully");
-        return JNI_TRUE;
+        return env->NewStringUTF("OK");
     } catch (const std::exception& e) {
-        LOGE("Exception loading MNN LLM: %s", e.what());
+        std::string err = std::string("ERR:exception: ") + e.what();
+        LOGE("%s", err.c_str());
         releaseLocked();
-        return JNI_FALSE;
+        return env->NewStringUTF(err.c_str());
     } catch (...) {
         LOGE("Unknown exception loading MNN LLM");
         releaseLocked();
-        return JNI_FALSE;
+        return env->NewStringUTF("ERR:unknown C++ exception");
     }
 }
 
