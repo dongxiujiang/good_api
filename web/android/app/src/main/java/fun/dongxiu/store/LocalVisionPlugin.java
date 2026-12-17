@@ -21,14 +21,6 @@ import com.google.mlkit.vision.barcode.BarcodeScanner;
 import com.google.mlkit.vision.barcode.BarcodeScanning;
 import com.google.mlkit.vision.barcode.common.Barcode;
 import com.google.mlkit.vision.common.InputImage;
-import com.google.mlkit.vision.label.ImageLabel;
-import com.google.mlkit.vision.label.ImageLabeler;
-import com.google.mlkit.vision.label.ImageLabeling;
-import com.google.mlkit.vision.label.defaults.ImageLabelerOptions;
-import com.google.mlkit.vision.objects.DetectedObject;
-import com.google.mlkit.vision.objects.ObjectDetection;
-import com.google.mlkit.vision.objects.ObjectDetector;
-import com.google.mlkit.vision.objects.defaults.ObjectDetectorOptions;
 
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
@@ -44,8 +36,6 @@ public class LocalVisionPlugin extends Plugin {
     private OnnxVisionEngine onnxEngine;
     private LocalVlmEngine vlmEngine;
     private BarcodeScanner barcodeScanner;
-    private ImageLabeler imageLabeler;
-    private ObjectDetector objectDetector;
 
     private synchronized LocalVlmEngine ensureVlmEngine() {
         if (vlmEngine == null) {
@@ -60,19 +50,6 @@ public class LocalVisionPlugin extends Plugin {
         }
         if (barcodeScanner == null) {
             barcodeScanner = BarcodeScanning.getClient();
-        }
-        if (imageLabeler == null) {
-            ImageLabelerOptions opts = new ImageLabelerOptions.Builder()
-                    .setConfidenceThreshold(0.55f)
-                    .build();
-            imageLabeler = ImageLabeling.getClient(opts);
-        }
-        if (objectDetector == null) {
-            ObjectDetectorOptions objOpts = new ObjectDetectorOptions.Builder()
-                    .setDetectorMode(ObjectDetectorOptions.SINGLE_IMAGE_MODE)
-                    .enableMultipleObjects()
-                    .build();
-            objectDetector = ObjectDetection.getClient(objOpts);
         }
     }
 
@@ -149,23 +126,59 @@ public class LocalVisionPlugin extends Plugin {
         } catch (Exception ignored) {}
         item.put("barcodes", barcodesArr);
 
-        // 3. 通用视觉标签（单品模式总是跑；多品模式仅在无文字时兜底）
-        JSArray labelsArr = new JSArray();
-        if (includeLabelsAlways || ocrLines.isEmpty()) {
+        // 3. PP-ShiTuV2 商品 512 维视觉指纹向量
+        JSArray embArr = new JSArray();
+        try {
+            float[] vec = onnxEngine.extractFeature(bitmap);
+            if (vec != null) {
+                for (float v : vec) {
+                    embArr.put((double) v);
+                }
+            }
+        } catch (Exception ignored) {}
+        item.put("embedding", embArr);
+        item.put("labels", new JSArray());
+        return item;
+    }
+
+    /**
+     * 单独提取一张商品图的 PP-ShiTuV2 512 维视觉指纹向量（用于多角度样本建库与视频帧检索）
+     */
+    @PluginMethod
+    public void extractEmbedding(PluginCall call) {
+        final String rawBase64 = call.getString("base64", "");
+        if (rawBase64 == null || rawBase64.isEmpty()) {
+            call.reject("缺少图片数据");
+            return;
+        }
+        executor.execute(() -> {
+            Bitmap bitmap = null;
             try {
-                List<ImageLabel> labels = Tasks.await(imageLabeler.process(inputImage));
-                if (labels != null) {
-                    for (ImageLabel l : labels) {
-                        JSObject lo = new JSObject();
-                        lo.put("text", l.getText());
-                        lo.put("confidence", l.getConfidence());
-                        labelsArr.put(lo);
+                bitmap = decodeBase64Bitmap(rawBase64);
+                if (bitmap == null) {
+                    call.reject("无法解析图片内容");
+                    return;
+                }
+                ensureClients();
+                float[] vec = onnxEngine.extractFeature(bitmap);
+                JSArray embArr = new JSArray();
+                if (vec != null) {
+                    for (float v : vec) {
+                        embArr.put((double) v);
                     }
                 }
-            } catch (Exception ignored) {}
-        }
-        item.put("labels", labelsArr);
-        return item;
+                JSObject res = new JSObject();
+                res.put("embedding", embArr);
+                res.put("dim", embArr.length());
+                call.resolve(res);
+            } catch (Exception e) {
+                call.reject("提取商品指纹失败: " + e.getMessage());
+            } finally {
+                if (bitmap != null && !bitmap.isRecycled()) {
+                    bitmap.recycle();
+                }
+            }
+        });
     }
 
     /**
@@ -225,56 +238,12 @@ public class LocalVisionPlugin extends Plugin {
                 int imgW = bitmap.getWidth();
                 int imgH = bitmap.getHeight();
 
-                // 阶段 1：默认并行跑 SKU-110K 货架检测 + COCO 通用多目标检测，并滤除键盘按键误框
-                List<OnnxVisionEngine.ProductBox> skuBoxes =
-                        onnxEngine.detectProducts(bitmap, confThresh, 0.45f, maxItems);
-                List<OnnxVisionEngine.ProductBox> generalBoxes = new ArrayList<>();
-                try {
-                    generalBoxes = onnxEngine.detectGeneralObjects(bitmap, 0.25f, 0.45f, maxItems);
-                } catch (Exception ignored) {}
-
-                List<OnnxVisionEngine.ProductBox> stage1Merged =
-                        onnxEngine.filterKeyboardNoise(skuBoxes, generalBoxes, imgW, imgH);
+                // 纯 SKU-110K 零售商品主体检测（已移除通用 COCO 与 ML Kit 杂物误框）
                 List<OnnxVisionEngine.ProductBox> boxes =
-                        onnxEngine.mergeAndSortBoxes(stage1Merged, null, 0.45f, maxItems, imgW, imgH);
-                String detectorMode = (!skuBoxes.isEmpty() && !generalBoxes.isEmpty())
-                        ? "multi-fusion"
-                        : (!generalBoxes.isEmpty() ? "yolo11n-general" : "sku110k");
-
-                // 阶段 2：若融合后仍 < 3 件，再补充低阈值 SKU-110K (0.14) + ML Kit 无类别多物体检测
-                if (boxes.size() < 3) {
-                    List<OnnxVisionEngine.ProductBox> extraSku = new ArrayList<>();
-                    try {
-                        extraSku = onnxEngine.detectProducts(bitmap, 0.14f, 0.45f, maxItems);
-                    } catch (Exception ignored) {}
-
-                    List<OnnxVisionEngine.ProductBox> fused = new ArrayList<>(boxes);
-                    if (!extraSku.isEmpty()) {
-                        fused.addAll(onnxEngine.filterKeyboardNoise(extraSku, generalBoxes, imgW, imgH));
-                    }
-
-                    try {
-                        InputImage wholeInput = InputImage.fromBitmap(bitmap, 0);
-                        List<DetectedObject> detected = Tasks.await(objectDetector.process(wholeInput));
-                        if (detected != null && !detected.isEmpty()) {
-                            float minSide = Math.max(24f, Math.min(imgW, imgH) * 0.03f);
-                            for (DetectedObject obj : detected) {
-                                Rect r = obj.getBoundingBox();
-                                int x1 = Math.max(0, r.left);
-                                int y1 = Math.max(0, r.top);
-                                int x2 = Math.min(imgW, r.right);
-                                int y2 = Math.min(imgH, r.bottom);
-                                if ((x2 - x1) >= minSide && (y2 - y1) >= minSide) {
-                                    fused.add(new OnnxVisionEngine.ProductBox(x1, y1, x2, y2, 0.42f));
-                                }
-                            }
-                        }
-                    } catch (Exception ignored) {}
-
-                    if (!fused.isEmpty()) {
-                        boxes = onnxEngine.mergeAndSortBoxes(fused, null, 0.45f, maxItems, imgW, imgH);
-                        detectorMode = "multi-fusion";
-                    }
+                        onnxEngine.detectProducts(bitmap, confThresh, 0.45f, maxItems);
+                String detectorMode = "sku110k";
+                if (boxes.isEmpty()) {
+                    boxes = onnxEngine.detectProducts(bitmap, 0.16f, 0.45f, maxItems);
                 }
 
                 boolean fallbackWholeImage = false;
@@ -324,7 +293,7 @@ public class LocalVisionPlugin extends Plugin {
                 JSObject result = new JSObject();
                 result.put("imageWidth", imgW);
                 result.put("imageHeight", imgH);
-                result.put("engine", "yolo11n-sku110k+general+ppocrv5");
+                result.put("engine", "sku110k+pp-shituv2+ppocrv5");
                 result.put("detectorMode", detectorMode);
                 result.put("fallbackWholeImage", fallbackWholeImage);
                 result.put("items", itemsArr);

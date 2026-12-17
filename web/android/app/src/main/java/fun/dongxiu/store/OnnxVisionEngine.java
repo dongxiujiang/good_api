@@ -26,18 +26,20 @@ import ai.onnxruntime.OrtSession;
 
 /**
  * 纯端侧 ONNX Runtime 视觉引擎：
- * 1. SKU-110K YOLO11n (640x640) 多商品货架目标检测
- * 2. PP-OCRv5 Mobile ONNX (Det + Rec) 中文包装文字检测与识别
+ * 1. SKU-110K YOLO11n (640x640) 零售商品目标检测
+ * 2. PP-ShiTuV2 (PPLCNetV2 224x224 -> 512维 L2归一化特征向量) 工业级商品视觉指纹提取
+ * 3. PP-OCRv5 Mobile ONNX (Det + Rec) 中文包装文字检测与识别
  */
 public class OnnxVisionEngine {
     private static final String ASSET_DIR = "models";
     private static final String YOLO_MODEL = "sku110k-yolo11-n640.onnx";
-    private static final String GENERAL_YOLO_MODEL = "yolo11n_640.onnx";
+    private static final String SHITU_REC_MODEL = "pp_shituv2_rec.onnx";
     private static final String DET_MODEL = "ppocrv5_det.onnx";
     private static final String REC_MODEL = "ppocrv5_rec.onnx";
     private static final String DICT_FILE = "ppocrv5_dict.txt";
 
     private static final int YOLO_SIZE = 640;
+    private static final int SHITU_SIZE = 224;
     private static final int DET_MAX_SIDE = 736;
     private static final int REC_HEIGHT = 48;
     private static final int REC_MAX_WIDTH = 640;
@@ -88,11 +90,11 @@ public class OnnxVisionEngine {
     private final Context appContext;
     private OrtEnvironment env;
     private OrtSession yoloSession;
-    private OrtSession generalYoloSession;
+    private OrtSession shituRecSession;
     private OrtSession detSession;
     private OrtSession recSession;
     private String yoloInputName;
-    private String generalYoloInputName;
+    private String shituRecInputName;
     private String detInputName;
     private String recInputName;
     private List<String> vocab;
@@ -163,14 +165,58 @@ public class OnnxVisionEngine {
         }
     }
 
-    private synchronized void ensureGeneralYolo() throws Exception {
+    private synchronized void ensureShiTuRec() throws Exception {
         ensureEnv();
-        if (generalYoloSession == null) {
-            File f = ensureModelFile(GENERAL_YOLO_MODEL);
+        if (shituRecSession == null) {
+            File f = ensureModelFile(SHITU_REC_MODEL);
             try (OrtSession.SessionOptions opts = buildSessionOptions()) {
-                generalYoloSession = env.createSession(f.getAbsolutePath(), opts);
-                generalYoloInputName = generalYoloSession.getInputNames().iterator().next();
+                shituRecSession = env.createSession(f.getAbsolutePath(), opts);
+                shituRecInputName = shituRecSession.getInputNames().iterator().next();
             }
+        }
+    }
+
+    /**
+     * 使用百度 PP-ShiTuV2 (PPLCNetV2) 提取商品 512 维 L2 归一化视觉指纹向量
+     */
+    public float[] extractFeature(Bitmap src) throws Exception {
+        ensureShiTuRec();
+        Bitmap resized = Bitmap.createScaledBitmap(src, SHITU_SIZE, SHITU_SIZE, true);
+        int plane = SHITU_SIZE * SHITU_SIZE;
+        int[] pixels = new int[plane];
+        resized.getPixels(pixels, 0, SHITU_SIZE, 0, 0, SHITU_SIZE, SHITU_SIZE);
+        if (resized != src && !resized.isRecycled()) {
+            resized.recycle();
+        }
+
+        float[] inputData = new float[3 * plane];
+        for (int i = 0; i < plane; i++) {
+            int p = pixels[i];
+            float r = ((p >> 16) & 0xFF) / 255.0f;
+            float g = ((p >> 8) & 0xFF) / 255.0f;
+            float b = (p & 0xFF) / 255.0f;
+            inputData[i] = (r - IMAGENET_MEAN[0]) / IMAGENET_STD[0];
+            inputData[plane + i] = (g - IMAGENET_MEAN[1]) / IMAGENET_STD[1];
+            inputData[2 * plane + i] = (b - IMAGENET_MEAN[2]) / IMAGENET_STD[2];
+        }
+
+        try (OnnxTensor inputTensor = OnnxTensor.createTensor(
+                env, FloatBuffer.wrap(inputData), new long[]{1, 3, SHITU_SIZE, SHITU_SIZE});
+             OrtSession.Result result = shituRecSession.run(Collections.singletonMap(shituRecInputName, inputTensor))) {
+            float[][] out = (float[][]) result.get(0).getValue(); // [1, 512]
+            float[] vec = out[0];
+            double sumSq = 0.0;
+            for (float v : vec) {
+                sumSq += (double) v * v;
+            }
+            float norm = (float) Math.sqrt(sumSq);
+            float[] normalized = new float[vec.length];
+            if (norm > 1e-6f) {
+                for (int i = 0; i < vec.length; i++) {
+                    normalized[i] = vec[i] / norm;
+                }
+            }
+            return normalized;
         }
     }
 
@@ -253,17 +299,6 @@ public class OnnxVisionEngine {
         return new YoloInput(inputData, scale, padX, padY, origW, origH);
     }
 
-    private static boolean isIgnoredGeneralClass(int clsIdx) {
-        // 过滤人物与大背景家具，避免拍桌面散放物品时把整张桌子/背景框成单个大框
-        return clsIdx == 0   // person
-                || clsIdx == 13 // bench
-                || clsIdx == 56 // chair
-                || clsIdx == 57 // couch
-                || clsIdx == 59 // bed
-                || clsIdx == 60 // dining table
-                || clsIdx == 61; // toilet
-    }
-
     /**
      * 使用 SKU-110K YOLO11n 检测图中所有零售商品外框
      */
@@ -304,146 +339,6 @@ public class OnnxVisionEngine {
         }
 
         return nmsAndSortBoxes(candidates, iouThresh, maxBoxes, inp.origW, inp.origH, false);
-    }
-
-    /**
-     * 使用通用 COCO 80 类 YOLO11n 检测散放桌面/地面物品（非货架场景兜底）
-     */
-    public List<ProductBox> detectGeneralObjects(Bitmap src, float confThresh, float iouThresh, int maxBoxes) throws Exception {
-        ensureGeneralYolo();
-        YoloInput inp = prepareYoloInput(src);
-
-        List<ProductBox> candidates = new ArrayList<>();
-        try (OnnxTensor inputTensor = OnnxTensor.createTensor(
-                env, FloatBuffer.wrap(inp.data), new long[]{1, 3, YOLO_SIZE, YOLO_SIZE});
-             OrtSession.Result result = generalYoloSession.run(Collections.singletonMap(generalYoloInputName, inputTensor))) {
-            float[][][] out = (float[][][]) result.get(0).getValue(); // [1, 84, 8400]
-            float[][] rows = out[0];
-            int numClasses = rows.length - 4;
-            int numAnchors = rows[0].length;
-            float minSide = Math.max(20f, Math.min(inp.origW, inp.origH) * 0.025f);
-
-            for (int i = 0; i < numAnchors; i++) {
-                int bestCls = -1;
-                float bestConf = confThresh;
-                for (int c = 0; c < numClasses; c++) {
-                    float sc = rows[4 + c][i];
-                    if (sc >= bestConf) {
-                        bestConf = sc;
-                        bestCls = c;
-                    }
-                }
-                if (bestCls < 0) continue;
-
-                float cx = rows[0][i];
-                float cy = rows[1][i];
-                float bw = rows[2][i];
-                float bh = rows[3][i];
-
-                float x1 = (cx - bw * 0.5f - inp.padX) / inp.scale;
-                float y1 = (cy - bh * 0.5f - inp.padY) / inp.scale;
-                float x2 = (cx + bw * 0.5f - inp.padX) / inp.scale;
-                float y2 = (cy + bh * 0.5f - inp.padY) / inp.scale;
-
-                x1 = Math.max(0f, Math.min(inp.origW - 1f, x1));
-                y1 = Math.max(0f, Math.min(inp.origH - 1f, y1));
-                x2 = Math.max(0f, Math.min(inp.origW, x2));
-                y2 = Math.max(0f, Math.min(inp.origH, y2));
-
-                if ((x2 - x1) < minSide || (y2 - y1) < minSide) continue;
-                candidates.add(new ProductBox(x1, y1, x2, y2, bestConf, bestCls));
-            }
-        }
-
-        return nmsAndSortBoxes(candidates, iouThresh, maxBoxes, inp.origW, inp.origH, true);
-    }
-
-    /**
-     * 场景自适应融合 + 背景/办公设备干扰过滤：
-     * 1. 仅当 SKU-110K 高置信度框 (>=0.45) 达到 >=5 个时判定为货架场景；非货架杂乱桌面将 SKU 门槛提升到 0.55，消除 90% 杂物误框。
-     * 2. 自动剔除落在人、桌子、椅子、沙发、床以及电脑/屏幕/键盘/鼠标内部的低置信度 SKU 碎片框。
-     */
-    public List<ProductBox> filterKeyboardNoise(
-            List<ProductBox> skuBoxes,
-            List<ProductBox> generalBoxes,
-            int origW,
-            int origH
-    ) {
-        List<ProductBox> officeDevices = new ArrayList<>();
-        List<ProductBox> bgMasks = new ArrayList<>();
-        List<ProductBox> foregroundGeneral = new ArrayList<>();
-        if (generalBoxes != null) {
-            for (ProductBox b : generalBoxes) {
-                if (isIgnoredGeneralClass(b.classId)) {
-                    bgMasks.add(b);
-                } else if (b.classId == 62 || b.classId == 63 || b.classId == 64 || b.classId == 65 || b.classId == 66) {
-                    officeDevices.add(b);
-                } else {
-                    foregroundGeneral.add(b);
-                }
-            }
-        }
-
-        int highConfSku = 0;
-        if (skuBoxes != null) {
-            for (ProductBox sb : skuBoxes) {
-                if (sb.confidence >= 0.45f) highConfSku++;
-            }
-        }
-        boolean isShelfScene = highConfSku >= 5;
-        float skuMinConf = isShelfScene ? 0.25f : 0.55f;
-
-        List<ProductBox> cleanedSku = new ArrayList<>();
-        if (skuBoxes != null) {
-            for (ProductBox sb : skuBoxes) {
-                if (sb.confidence < skuMinConf) continue;
-                boolean isNoise = false;
-                float cx = (sb.x1 + sb.x2) * 0.5f;
-                float cy = (sb.y1 + sb.y2) * 0.5f;
-                float sArea = Math.max(1f, (sb.x2 - sb.x1) * (sb.y2 - sb.y1));
-                for (ProductBox od : officeDevices) {
-                    float odArea = Math.max(1f, (od.x2 - od.x1) * (od.y2 - od.y1));
-                    boolean centerInside = cx >= od.x1 && cx <= od.x2 && cy >= od.y1 && cy <= od.y2;
-                    if ((centerInside && (sArea / odArea) < 0.28f) || computeIoU(sb, od) > 0.45f || computeIoAMin(sb, od) > 0.70f) {
-                        isNoise = true;
-                        break;
-                    }
-                }
-                if (!isNoise && !isShelfScene) {
-                    for (ProductBox bg : bgMasks) {
-                        if (computeIoAMin(sb, bg) > 0.65f) {
-                            isNoise = true;
-                            break;
-                        }
-                    }
-                }
-                if (!isNoise) {
-                    cleanedSku.add(sb);
-                }
-            }
-        }
-
-        List<ProductBox> combined = new ArrayList<>(cleanedSku);
-        combined.addAll(foregroundGeneral);
-
-        if (combined.isEmpty() && !officeDevices.isEmpty()) {
-            combined.addAll(officeDevices);
-        }
-        return combined;
-    }
-
-    public List<ProductBox> mergeAndSortBoxes(
-            List<ProductBox> primary,
-            List<ProductBox> secondary,
-            float iouThresh,
-            int maxBoxes,
-            int origW,
-            int origH
-    ) {
-        List<ProductBox> combined = new ArrayList<>();
-        if (primary != null) combined.addAll(primary);
-        if (secondary != null) combined.addAll(secondary);
-        return nmsAndSortBoxes(combined, iouThresh, maxBoxes, origW, origH, true);
     }
 
     private List<ProductBox> nmsAndSortBoxes(

@@ -36,14 +36,13 @@ jobs:
           npm run build
           npx cap sync android
 
-      - name: Download on-device ONNX vision models (YOLO11n-SKU110K + YOLO11n-General + PP-OCRv5)
+      - name: Download on-device ONNX vision models (SKU110K + PP-ShiTuV2 + PP-OCRv5)
         run: |
           MODEL_DIR="web/android/app/src/main/assets/models"
-          mkdir -p "$MODEL_DIR"
+          mkdir -p "$MODEL_DIR" /tmp/shitu_dl
+          rm -f "$MODEL_DIR/yolo11n_640.onnx"
           curl -fSL --retry 3 -o "$MODEL_DIR/sku110k-yolo11-n640.onnx" \
             "https://huggingface.co/chistopat/sku110k-yolo11-object-detector/resolve/main/weights/sku110k-yolo11-n640.onnx"
-          curl -fSL --retry 3 -o "$MODEL_DIR/yolo11n_640.onnx" \
-            "https://huggingface.co/vitorsalomao/yolo11n-onnx/resolve/main/yolo11n_640.onnx"
           curl -fSL --retry 3 -o "$MODEL_DIR/ppocrv5_det.onnx" \
             "https://huggingface.co/ilaylow/PP_OCRv5_mobile_onnx/resolve/main/ppocrv5_det.onnx"
           curl -fSL --retry 3 -o "$MODEL_DIR/ppocrv5_rec.onnx" \
@@ -52,6 +51,23 @@ jobs:
             curl -fSL --retry 3 -o "$MODEL_DIR/ppocrv5_dict.txt" \
               "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/chinese/dict.txt"
           fi
+          curl -fSL --retry 3 -o /tmp/shitu_dl/rec.tar \
+            "https://paddle-imagenet-models-name.bj.bcebos.com/dygraph/rec/models/inference/PP-ShiTuV2/general_PPLCNetV2_base_pretrained_v1.0_infer.tar"
+          tar -xf /tmp/shitu_dl/rec.tar -C /tmp/shitu_dl
+          python3 -m pip install -q "paddle2onnx==1.3.1"
+          python3 - << 'PYEOF'
+          import sys, types
+          sys.modules['paddle'] = types.ModuleType('paddle')
+          import paddle2onnx
+          paddle2onnx.export(
+              '/tmp/shitu_dl/general_PPLCNetV2_base_pretrained_v1.0_infer/inference.pdmodel',
+              '/tmp/shitu_dl/general_PPLCNetV2_base_pretrained_v1.0_infer/inference.pdiparams',
+              'web/android/app/src/main/assets/models/pp_shituv2_rec.onnx',
+              opset_version=13,
+              enable_onnx_checker=True,
+          )
+          PYEOF
+          rm -rf /tmp/shitu_dl
           ls -lh "$MODEL_DIR"
 
       - name: Download MNN 3.6.2 Android LLM runtime & headers

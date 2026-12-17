@@ -1,4 +1,5 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
+import { searchSimilarProduct } from './visualIndex.js';
 
 const LocalVision = registerPlugin('LocalVision');
 
@@ -664,9 +665,10 @@ export async function recognizeGoodsLocally(blobOrUrl, { storeCategories = [], s
     categorySource: source,
     barcode,
     attrs,
-    labels: labels.slice(0, 5),
+    labels: [],
+    embedding: Array.isArray(raw?.embedding) ? raw.embedding : [],
     rawLineCount: lines.length,
-    engine: raw?.engine || 'ppocrv5-onnx',
+    engine: raw?.engine || 'ppocrv5+pp-shituv2',
   };
 }
 
@@ -691,7 +693,7 @@ function findPossibleDuplicate(name, barcode, storeGoodsList = []) {
  */
 export async function recognizeAllGoodsLocally(
   blobOrUrl,
-  { storeCategories = [], storeGoodsList = [], maxItems = 45, confThreshold = 0.25 } = {}
+  { storeCategories = [], storeGoodsList = [], storeId = '', maxItems = 45, confThreshold = 0.25 } = {}
 ) {
   if (!Capacitor.isNativePlatform()) {
     throw new Error('端侧多商品识图仅在安卓客户端可用');
@@ -705,23 +707,48 @@ export async function recognizeAllGoodsLocally(
 
   const rawItems = Array.isArray(raw?.items) ? raw.items : [];
   const seenNamesInPhoto = new Map();
-  const items = rawItems.map((it, idx) => {
+  const items = [];
+  for (let idx = 0; idx < rawItems.length; idx++) {
+    const it = rawItems[idx];
     const lines = Array.isArray(it?.lines) ? it.lines : [];
     const fullText = String(it?.fullText || '');
     const barcodes = Array.isArray(it?.barcodes) ? it.barcodes : [];
     const labels = Array.isArray(it?.labels) ? it.labels : [];
+    const embedding = Array.isArray(it?.embedding) ? it.embedding : [];
 
-    const { name, candidates } = buildNameAndCandidates(lines, labels, it?.imageHeight);
+    let { name, candidates } = buildNameAndCandidates(lines, labels, it?.imageHeight);
     const attrs = extractAttrs(fullText);
     const barcode = barcodes.find((b) => /^\d{8,14}$/.test(b)) || barcodes[0] || '';
-    const { category, suggestedCategory, source } = classifyGoods({
+    let { category, suggestedCategory, source } = classifyGoods({
       fullText,
       lines,
       labels,
       storeCategories,
       storeGoodsList,
     });
+
+    // PP-ShiTuV2 本地商品视觉指纹秒级检索（5ms 内命中店铺已建档商品）
+    let visualMatch = null;
+    if (embedding.length >= 64) {
+      visualMatch = await searchSimilarProduct(storeId, embedding, 0.78);
+      if (visualMatch && visualMatch.name) {
+        name = visualMatch.name;
+        candidates = [visualMatch.name, ...candidates.filter((c) => c !== visualMatch.name)].slice(0, 6);
+        if (visualMatch.category && storeCategories.includes(visualMatch.category)) {
+          category = visualMatch.category;
+          suggestedCategory = '';
+          source = 'visual-index';
+        }
+      }
+    }
+
     let duplicate = findPossibleDuplicate(name, barcode, storeGoodsList);
+    if (!duplicate && visualMatch && visualMatch.name) {
+      duplicate = {
+        reason: `指纹命中 ${Math.round(visualMatch.score * 100)}%`,
+        goods: { name: visualMatch.name, price: visualMatch.price },
+      };
+    }
     const normName = cleanTextToken(name).toLowerCase().replace(/\s+/g, '');
     const itemIndex = it?.index || idx + 1;
     if (!duplicate && normName && normName.length >= 2) {
@@ -732,11 +759,13 @@ export async function recognizeAllGoodsLocally(
       }
     }
 
-    return {
+    items.push({
       index: itemIndex,
       confidence: Number(it?.confidence || 0),
       box: it?.box || { x: 0, y: 0, w: 1, h: 1 },
       cropBase64: it?.cropBase64 || '',
+      embedding,
+      visualMatch,
       name,
       candidates,
       category,
@@ -744,80 +773,37 @@ export async function recognizeAllGoodsLocally(
       categorySource: source,
       barcode,
       attrs,
-      price: '',
+      price: visualMatch?.price ? String(visualMatch.price) : '',
       purchasePrice: '',
       selected: !duplicate && Boolean(name),
       duplicate,
       rawLineCount: lines.length,
       ocrText: fullText.replace(/\s+/g, ' ').trim().slice(0, 140),
-    };
-  });
+    });
+  }
 
   return {
     imageDataUrl: base64,
     imageWidth: raw?.imageWidth || 0,
     imageHeight: raw?.imageHeight || 0,
-    engine: raw?.engine || 'yolo11n-sku110k+general+ppocrv5',
-    detectorMode: raw?.detectorMode || '',
+    engine: raw?.engine || 'sku110k+pp-shituv2+ppocrv5',
+    detectorMode: raw?.detectorMode || 'sku110k',
     fallbackWholeImage: Boolean(raw?.fallbackWholeImage),
     items,
   };
 }
 
 /**
- * 在原图上绘制编号绿框 (#1, #2, ...) 用于 Set-of-Mark (SoM) 逐框 AI 审核，
- * 避免在线视觉模型猜测坐标漂移，同时保留离线 YOLO 的精准选框与裁剪图。
+ * 提取单张商品图的 PP-ShiTuV2 512 维视觉指纹向量
  */
-export async function renderAnnotatedImage(dataUrl, items = [], maxSide = 1280, quality = 0.85) {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => {
-      const ratio = Math.min(1, maxSide / Math.max(img.width, img.height));
-      const w = Math.max(1, Math.round(img.width * ratio));
-      const h = Math.max(1, Math.round(img.height * ratio));
-      const canvas = document.createElement('canvas');
-      canvas.width = w;
-      canvas.height = h;
-      const ctx = canvas.getContext('2d');
-      ctx.drawImage(img, 0, 0, w, h);
-
-      const lineW = Math.max(3, Math.round(Math.min(w, h) * 0.005));
-      const fontSize = Math.max(16, Math.round(Math.min(w, h) * 0.028));
-      ctx.font = `bold ${fontSize}px sans-serif`;
-      ctx.textBaseline = 'top';
-
-      for (const it of items) {
-        const b = it?.box;
-        if (!b) continue;
-        const x = Math.max(0, Math.min(1, Number(b.x) || 0)) * w;
-        const y = Math.max(0, Math.min(1, Number(b.y) || 0)) * h;
-        const bw = Math.max(0.02, Math.min(1, Number(b.w) || 0.1)) * w;
-        const bh = Math.max(0.02, Math.min(1, Number(b.h) || 0.1)) * h;
-
-        ctx.strokeStyle = '#00e676';
-        ctx.lineWidth = lineW;
-        ctx.strokeRect(x, y, bw, bh);
-
-        const label = `#${it.index}`;
-        const tw = ctx.measureText(label).width;
-        const padX = 6;
-        const padY = 3;
-        const tagW = tw + padX * 2;
-        const tagH = fontSize + padY * 2;
-        const tagX = Math.min(Math.max(0, x), Math.max(0, w - tagW));
-        const tagY = Math.min(Math.max(0, y), Math.max(0, h - tagH));
-
-        ctx.fillStyle = '#059669';
-        ctx.fillRect(tagX, tagY, tagW, tagH);
-        ctx.fillStyle = '#ffffff';
-        ctx.fillText(label, tagX + padX, tagY + padY);
-      }
-
-      resolve(canvas.toDataURL('image/jpeg', quality));
-    };
-    img.onerror = () => reject(new Error('生成标注图失败'));
-    img.src = dataUrl;
-  });
+export async function extractProductEmbedding(base64) {
+  if (!Capacitor.isNativePlatform() || !base64) return null;
+  try {
+    const res = await LocalVision.extractEmbedding({ base64 });
+    return Array.isArray(res?.embedding) && res.embedding.length >= 64 ? res.embedding : null;
+  } catch {
+    return null;
+  }
 }
 
 // =========================
@@ -1016,148 +1002,136 @@ function parseVlmJsonWithRescue(rawText) {
 
 const VLM_DISTRACTOR_RE = /^(笔记本电脑|笔记本|台式电脑|电脑|显示器|电脑屏幕|屏幕|键盘|鼠标|插线板|排插|电源适配器|充电线|数据线|桌子|椅子|办公桌|书桌|货架|人体|手臂|手指)$/;
 
-export async function analyzeBatchWithLocalVlm(imageDataUrl, existingCategories = [], modelId = 'qwen3-vl-4b') {
+/**
+ * 单品高清离线 VLM 精修：
+ * 每件商品独享 420×420 完整视觉分辨率 + 高清 PP-OCRv5 包装文字，输出极短单条 JSON（maxTokens=160），
+ * 彻底解决整图压糊小字、JSON 截断与乱编品名问题。
+ */
+export async function identifySingleItemWithLocalVlm(
+  cropBase64,
+  ocrText = '',
+  barcode = '',
+  existingCategories = [],
+  modelId = 'qwen3-vl-4b'
+) {
   if (!Capacitor.isNativePlatform()) {
     throw new Error('离线视觉大模型仅在安卓客户端可用');
   }
+  const cleanOcr = String(ocrText || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 96);
+  const bcHint = barcode ? `，条码：${barcode}` : '';
   const catHint = existingCategories.length > 0
-    ? `店铺现有分类：[${existingCategories.slice(0, 40).join('、')}]，匹配时优先使用；不匹配则给2-4字常见零售分类。`
-    : '请为每个商品给出2-4字常见零售分类（如饮料、零食、日用百货、文具办公、粮油调味、母婴用品等）。';
+    ? `优先分类：[${existingCategories.slice(0, 24).join('、')}]，不匹配给2-4字零售分类。`
+    : '分类给2-4字常见零售分类（如饮料、零食、日化、烟酒、粮油调味、方便速食）。';
 
-  const prompt = `你是零售门店商品建档专家。请识别图中所有【待上架的实体零售商品】，严格排除笔记本电脑、显示器、键盘、鼠标、桌面、货架、手和人体等非商品。
+  const prompt = `你是零售商品建档审核专家。这是裁剪出的单件商品特写，高清包装文字：「${cleanOcr || '无文字'}」${bcHint}。
 ${catHint}
-要求：
-1. name 必须是清晰规范的中文商品名（品牌+品名+关键口味/规格，如“农夫山泉天然水550ml”），不要输出促销语或净含量字样。
-2. 同款重复摆放的商品只输出最清晰正面的 1 条（不要重复列出同款），单图最多输出 25 种不同商品。
-3. 每个商品必须返回 bbox_2d: [ymin, xmin, ymax, xmax]（0-1000 整数坐标）。
-4. 只返回严格 JSON，不要任何解释文字或 markdown：
-{"scene":"一句话描述画面","items":[{"name":"商品名","category":"分类","specs":[{"key":"规格","value":"550ml"}],"bbox_2d":[100,200,500,450],"confidence":0.95}]}`;
+规则：
+1. 若画面不是实体零售商品（如电脑、显示器、键盘、鼠标、桌面、饭碗、人手、空背景），返回 {"ok":false}。
+2. 若是商品，结合画面和包装文字给出规范中文商品名 name（品牌+品名+口味/规格，严禁编造包装上没有的品牌）、分类 cat、规格 spec（如500ml，无则留空）。
+只输出一行严格 JSON，不要解释：
+{"ok":true,"name":"商品名","cat":"分类","spec":"规格"}`;
 
-  const promptPrefix = modelId === 'qwen3.5-9b' ? '/no_think\n' : '';
   const rawRes = await LocalVision.analyzeImageWithVlm({
-    imageBase64: imageDataUrl,
+    imageBase64: cropBase64,
     modelId,
-    prompt: promptPrefix + prompt,
-    maxTokens: 2048,
+    prompt,
+    maxTokens: 160,
   });
-
-  const parsed = parseVlmJsonWithRescue(rawRes?.rawText || '');
-  if (!parsed || !Array.isArray(parsed.items)) {
-    throw new Error('离线大模型未能返回有效商品清单，请靠近重拍或切换在线 AI');
+  const rawText = String(rawRes?.rawText || '');
+  const parsed = parseVlmJsonWithRescue(rawText);
+  if (!parsed || typeof parsed !== 'object' || (typeof parsed.ok === 'undefined' && !parsed.name)) {
+    return {
+      applied: false,
+      ok: true,
+      name: '',
+      cat: '',
+      spec: '',
+      elapsedMs: Number(rawRes?.elapsedMs || 0),
+      rawPreview: rawText.replace(/\s+/g, ' ').trim().slice(0, 60),
+    };
   }
-
-  const seen = new Set();
-  const items = [];
-  for (const it of parsed.items) {
-    const name = String(it?.name || '').trim();
-    if (!name || VLM_DISTRACTOR_RE.test(name)) continue;
-    const normKey = name.toLowerCase().replace(/\s+/g, '');
-    if (seen.has(normKey)) continue;
-    seen.add(normKey);
-
-    let box = { x: 0.08, y: 0.08, w: 0.84, h: 0.84 };
-    const b = Array.isArray(it?.bbox_2d) ? it.bbox_2d.map(Number) : null;
-    if (b && b.length === 4 && b.every((n) => Number.isFinite(n))) {
-      const y1 = Math.max(0, Math.min(1000, b[0])) / 1000;
-      const x1 = Math.max(0, Math.min(1000, b[1])) / 1000;
-      const y2 = Math.max(0, Math.min(1000, b[2])) / 1000;
-      const x2 = Math.max(0, Math.min(1000, b[3])) / 1000;
-      const bw = x2 - x1;
-      const bh = y2 - y1;
-      if (bw > 0.015 && bh > 0.015) {
-        box = { x: x1, y: y1, w: bw, h: bh };
-      }
-    }
-
-    items.push({
-      name,
-      category: String(it?.category || '').trim(),
-      specs: Array.isArray(it?.specs) ? it.specs : [],
-      box,
-      confidence: Number(it?.confidence) || 0.9,
-    });
-  }
-
   return {
-    scene: String(parsed.scene || '').trim(),
-    model: `离线 ${formatVlmLabel(modelId)}`,
+    applied: true,
+    ok: parsed.ok !== false,
+    name: String(parsed.name || '').trim(),
+    cat: String(parsed.cat || parsed.category || '').trim(),
+    spec: String(parsed.spec || '').trim(),
     elapsedMs: Number(rawRes?.elapsedMs || 0),
-    items,
+    rawPreview: '',
   };
 }
 
 /**
- * 离线三合一接力（YOLO 高清找框 + PP-OCRv5 高清读字 + 端侧 VLM 单次 SoM 融合精修）：
- * 彻底绕开端侧视觉编码器 420×420 整图压糊小字与坐标漂移的瓶颈，同时把推理耗时压缩到单次短 JSON。
+ * 批量逐件高清离线精修（SKU-110K 零售框选 + PP-ShiTuV2 指纹秒认 + 逐件高清 VLM 精修）
  */
-export async function refineBatchWithLocalVlm(imageDataUrl, localItems = [], existingCategories = [], modelId = 'qwen3-vl-4b') {
+export async function refineBatchPerItemWithLocalVlm(
+  localItems = [],
+  existingCategories = [],
+  modelId = 'qwen3-vl-4b',
+  storeId = '',
+  onProgress = null
+) {
   if (!Capacitor.isNativePlatform()) {
     throw new Error('离线视觉大模型仅在安卓客户端可用');
   }
-  const candidates = (localItems || []).slice(0, 30);
-  if (candidates.length === 0) {
-    return await analyzeBatchWithLocalVlm(imageDataUrl, existingCategories, modelId);
-  }
-
-  // 在图上标出 #1, #2... 编号绿框，作为 4B 的全局视觉锚点
-  const annotatedUrl = await renderAnnotatedImage(imageDataUrl, candidates, 840, 0.85);
-
-  const ocrLines = candidates.map((it) => {
-    const ocr = String(it.ocrText || it.name || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 64);
-    const bc = it.barcode ? ` 条码:${it.barcode}` : '';
-    return `#${it.index} OCR:"${ocr || '无文字'}"${bc}`;
-  }).join('\n');
-
-  const catHint = existingCategories.length > 0
-    ? `优先分类：[${existingCategories.slice(0, 30).join('、')}]，不匹配给2-4字常见零售分类。`
-    : '分类给2-4字常见零售分类（如饮料、零食、日化、烟酒、粮油调味、方便速食）。';
-
-  const prompt = `你是零售商品建档审核专家。图中已用绿框标出 #1 到 #${candidates.length}，下方是每个框高清识别出的包装文字：
-${ocrLines}
-${catHint}
-任务：逐个审核 #1~#${candidates.length}：
-1. 若不是实体商品（如电脑、显示器、键盘、鼠标、桌面、货架、手、价签、纯背景），或与前面编号完全同款重复，设 ok:false。
-2. 若是商品，结合高清 OCR 文字和画面整理出规范中文商品名 name（品牌+品名+口味/规格，严禁脱离 OCR 乱编无关品牌）、分类 cat、规格 spec（如 500ml，无则留空）。
-只返回严格 JSON，不要解释或 markdown，不要输出坐标：
-{"items":[{"i":1,"ok":true,"name":"商品名","cat":"饮料","spec":"500ml"},{"i":2,"ok":false}]}`;
-
-  const rawRes = await LocalVision.analyzeImageWithVlm({
-    imageBase64: annotatedUrl,
-    modelId,
-    prompt,
-    maxTokens: 1024,
-  });
-
-  const rawText = String(rawRes?.rawText || '');
-  const parsed = parseVlmJsonWithRescue(rawText);
-  const vlmList = Array.isArray(parsed?.items) ? parsed.items : [];
-  const byIdx = new Map();
-  for (const row of vlmList) {
-    const idx = Number(row?.i ?? row?.index);
-    if (Number.isFinite(idx) && idx > 0) byIdx.set(idx, row);
-  }
-
-  if (byIdx.size === 0) {
-    return {
-      model: `离线三合一 · ${formatVlmShortName(modelId)}（未生效）`,
-      elapsedMs: Number(rawRes?.elapsedMs || 0),
-      refinedCount: 0,
-      vlmApplied: false,
-      rawPreview: rawText.replace(/\s+/g, ' ').trim().slice(0, 80),
-      items: [],
-    };
-  }
-
+  const candidates = (localItems || []).slice(0, 12);
   const seenNames = new Set();
   const refined = [];
-  for (const orig of candidates) {
-    const row = byIdx.get(orig.index);
-    if (row && row.ok === false) {
+  let totalMs = 0;
+  let vlmAppliedCount = 0;
+  let visualHitCount = 0;
+  let lastRawPreview = '';
+
+  for (let idx = 0; idx < candidates.length; idx++) {
+    const orig = candidates[idx];
+    if (typeof onProgress === 'function') {
+      onProgress(idx + 1, candidates.length, orig);
+    }
+
+    // 1. 若已被 PP-ShiTuV2 本地商品指纹库高置信度命中，直接跳过大模型省时间
+    if (orig.visualMatch && orig.visualMatch.score >= 0.78 && orig.visualMatch.name) {
+      visualHitCount++;
+      const normKey = orig.visualMatch.name.toLowerCase().replace(/\s+/g, '');
+      if (!seenNames.has(normKey)) {
+        seenNames.add(normKey);
+        refined.push({
+          ...orig,
+          name: orig.visualMatch.name,
+          rawCategory: orig.visualMatch.category || orig.category || '',
+        });
+      }
       continue;
     }
-    const rawName = String(row?.name || orig.name || '').trim();
+
+    // 2. 无裁剪图则跳过 VLM
+    if (!orig.cropBase64) {
+      refined.push(orig);
+      continue;
+    }
+
+    // 3. 单件高清图 + 单件 OCR 送给离线 VLM（每件独享 420×420 清晰度）
+    const res = await identifySingleItemWithLocalVlm(
+      orig.cropBase64,
+      orig.ocrText || orig.name || '',
+      orig.barcode || '',
+      existingCategories,
+      modelId
+    );
+    totalMs += res.elapsedMs;
+
+    if (!res.applied) {
+      if (res.rawPreview) lastRawPreview = res.rawPreview;
+      refined.push(orig);
+      continue;
+    }
+    vlmAppliedCount++;
+    if (!res.ok) {
+      continue; // 明确判定为非零售商品杂物，剔除
+    }
+
+    const rawName = String(res.name || orig.name || '').trim();
     if (!rawName || VLM_DISTRACTOR_RE.test(rawName)) {
-      if (row) continue;
+      continue;
     }
     const normKey = rawName.toLowerCase().replace(/\s+/g, '');
     if (normKey && seenNames.has(normKey)) {
@@ -1165,31 +1139,30 @@ ${catHint}
     }
     if (normKey) seenNames.add(normKey);
 
-    const rawCat = String(row?.cat || row?.category || orig.category || '').trim();
-    const specVal = String(row?.spec || '').trim();
-    const specs = specVal
-      ? [{ key: '规格', value: specVal }]
+    const specs = res.spec
+      ? [{ key: '规格', value: res.spec }]
       : (Array.isArray(orig.specs) ? orig.specs : []);
     const origCands = Array.isArray(orig.candidates) ? orig.candidates : [];
-    const mergedCands = rawName
-      ? [rawName, ...origCands.filter((c) => c && c !== rawName)].slice(0, 6)
-      : origCands;
+    const mergedCands = [rawName, ...origCands.filter((c) => c && c !== rawName)].slice(0, 6);
 
     refined.push({
       ...orig,
-      name: rawName || orig.name || '',
+      name: rawName,
       candidates: mergedCands,
-      rawCategory: rawCat,
+      rawCategory: res.cat || orig.category || '',
       specs,
     });
   }
 
   return {
-    model: `离线三合一 · ${formatVlmShortName(modelId)}`,
-    elapsedMs: Number(rawRes?.elapsedMs || 0),
-    refinedCount: byIdx.size,
-    vlmApplied: true,
-    rawPreview: '',
+    model: vlmAppliedCount > 0 || visualHitCount > 0
+      ? `单品高清精修 · ${formatVlmShortName(modelId)}`
+      : `单品精修 · ${formatVlmShortName(modelId)}（未生效）`,
+    elapsedMs: totalMs,
+    refinedCount: vlmAppliedCount,
+    visualHitCount,
+    vlmApplied: vlmAppliedCount > 0 || visualHitCount > 0,
+    rawPreview: lastRawPreview,
     items: refined,
   };
 }

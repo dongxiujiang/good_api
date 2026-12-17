@@ -148,6 +148,9 @@
             <div v-if="aiScene" class="batch-ai-scene">
               ✨ {{ aiModelUsed ? `[${aiModelUsed}] ` : '' }}整图理解：{{ aiScene }}
             </div>
+            <div v-if="vlmNotice" class="batch-ai-scene" style="color: #b45309; background: rgba(245, 158, 11, 0.12);">
+              ⚠️ {{ vlmNotice }}
+            </div>
           </div>
 
           <!-- 批量新建/指定新品类快捷栏 -->
@@ -430,15 +433,16 @@ import {
   cropImageByBox,
   formatSquareCover,
   computeBoxIoU,
-  renderAnnotatedImage,
   getVisionPrefs,
   saveVisionPrefs,
   getVlmModelsStatus,
-  analyzeBatchWithLocalVlm,
-  refineBatchWithLocalVlm,
+  extractProductEmbedding,
+  identifySingleItemWithLocalVlm,
+  refineBatchPerItemWithLocalVlm,
   formatVlmShortName,
   formatVlmLabel,
 } from '../utils/localVision.js';
+import { upsertProductVectors } from '../utils/visualIndex.js';
 
 const props = defineProps({
   open: { type: Boolean, default: false },
@@ -477,6 +481,7 @@ const recognizing = ref(false);
 const aiAnalyzing = ref(false);
 const aiScene = ref('');
 const aiModelUsed = ref('');
+const vlmNotice = ref('');
 const saving = ref(false);
 const savedProgress = ref(0);
 const fallbackWholeImage = ref(false);
@@ -513,10 +518,7 @@ const currentModeBadge = computed(() => {
 const detectorModeLabel = computed(() => {
   if (aiModelUsed.value) return aiModelUsed.value;
   if (fallbackWholeImage.value || detectorMode.value === 'whole-image') return '整图兜底';
-  if (detectorMode.value === 'multi-fusion') return '多模型融合检测';
-  if (detectorMode.value === 'yolo11n-general') return '通用多物体检测';
-  if (detectorMode.value === 'sku110k-low') return '货架低阈值补检';
-  if (detectorMode.value === 'mlkit-object') return '无类别多物体检测';
+  if (detectorMode.value === 'sku110k') return 'SKU-110K 零售商品检测 + 指纹检索';
   return '';
 });
 const pendingSuggestedCategories = computed(() => {
@@ -659,6 +661,7 @@ function resetState() {
   aiAnalyzing.value = false;
   aiScene.value = '';
   aiModelUsed.value = '';
+  vlmNotice.value = '';
   saving.value = false;
   savedProgress.value = 0;
   fallbackWholeImage.value = false;
@@ -799,6 +802,7 @@ async function processImageBlob(fileOrBlob) {
   detectorMode.value = '';
   aiScene.value = '';
   aiModelUsed.value = '';
+  vlmNotice.value = '';
   await clearBatchDraft();
   await refreshVlmStatus();
 
@@ -853,6 +857,7 @@ async function processImageBlob(fileOrBlob) {
     const res = await recognizeAllGoodsLocally(fileOrBlob, {
       storeCategories: store.categories,
       storeGoodsList: store.goodsList,
+      storeId: store.currentStoreId || '',
       maxItems: 80,
       confThreshold: 0.25,
     });
@@ -986,65 +991,122 @@ async function runLocalVlmWholeImageAnalysis(explicitModelId = '') {
   if (!photoPreview.value || aiAnalyzing.value) return;
   const targetModel = explicitModelId || getReadyVlmModelId();
   if (!targetModel) {
-    showToast('请先前往「设置」页下载 Qwen3-VL 离线大模型', 'info', 3000);
+    showToast('请先前往「设置」页下载离线大模型', 'info', 3000);
     goToVlmSettings();
     return;
   }
   aiAnalyzing.value = true;
+  vlmNotice.value = '';
   const hasLocalBoxes = items.value.length > 0 && !fallbackWholeImage.value;
   recognizing.value = !hasLocalBoxes;
-  recognizingText.value = `正在使用离线 ${formatVlmLabel(targetModel)} 精修...`;
+  recognizingText.value = `正在用离线 ${formatVlmLabel(targetModel)} 逐件高清精修...`;
   recognizingSubtext.value = hasLocalBoxes
-    ? '结合高清包装文字与货架框选，正在规范品名、分类并剔除杂物'
-    : '完全断网在手机本地推理，请稍候';
+    ? '每件商品独立高清送入模型（搭配包装 OCR 与商品指纹库）'
+    : '单件整图高清识别中，请稍候';
   if (hasLocalBoxes) {
-    showToast('高清框选已完成，离线大模型正在结合文字精修品名...', 'info', 2600);
+    showToast(`正在逐件高清精修（共 ${Math.min(items.value.length, 12)} 件）...`, 'info', 2600);
   }
   try {
     const prevLocalItems = [...items.value];
     if (hasLocalBoxes) {
-      const res = await refineBatchWithLocalVlm(photoPreview.value, prevLocalItems, store.categories, targetModel);
-      aiModelUsed.value = res.model || '离线三合一';
+      const res = await refineBatchPerItemWithLocalVlm(
+        prevLocalItems,
+        store.categories,
+        targetModel,
+        store.currentStoreId || '',
+        (cur, total) => {
+          recognizingText.value = `正在逐件高清精修 ${cur}/${total}...`;
+        }
+      );
+      aiModelUsed.value = res.model || '单品高清精修';
       const mapped = (res.items || []).map((it, idx) => {
         const rawCat = String(it.rawCategory || it.category || '').trim();
         const matchedCat = store.categories.find((c) => c === rawCat) || '';
         const suggestedCat = matchedCat ? '' : rawCat;
-        const duplicate = Boolean(
+        const dupObj = it.duplicate || (
           it.name &&
           store.goodsList.some((g) => String(g.name || '').trim().toLowerCase() === it.name.toLowerCase())
+            ? { reason: '同品名', goods: { name: it.name } }
+            : null
         );
         return {
           ...it,
           index: idx + 1,
           category: matchedCat,
           suggestedCategory: suggestedCat,
-          duplicate,
-          selected: !duplicate && Boolean(it.name),
+          duplicate: dupObj,
+          selected: !dupObj && Boolean(it.name),
         };
       });
       if (!res.vlmApplied) {
         const preview = res.rawPreview ? `（返回片段：${res.rawPreview}）` : '';
-        showToast(`离线大模型输出未命中格式，已保留原始框选结果${preview}`, 'info', 4200);
+        vlmNotice.value = `离线大模型输出未命中格式，已保留原始框选与识字结果${preview}`;
+        showToast(vlmNotice.value, 'info', 4200);
       } else if (mapped.length > 0) {
         items.value = mapped;
         activeIndex.value = mapped[0]?.index || 0;
         flushSaveDraft();
         const sec = res.elapsedMs ? `（${(res.elapsedMs / 1000).toFixed(1)}s）` : '';
-        showToast(`${res.model} 精修完成：保留 ${mapped.length} 件商品${sec}`, 'success');
+        const hitTip = res.visualHitCount > 0 ? `，指纹秒认 ${res.visualHitCount} 件` : '';
+        showToast(`${res.model} 完成：保留 ${mapped.length} 件商品${hitTip}${sec}`, 'success');
       } else {
-        showToast('离线大模型判断画面中无待上架商品，已保留原始框选供手动核对', 'info', 3400);
+        vlmNotice.value = '离线大模型判断当前画面中未发现实体零售商品，已保留原始框选供手动核对';
+        showToast(vlmNotice.value, 'info', 3600);
       }
     } else {
-      const compressed = await compressDataUrl(photoPreview.value, 1024, 0.86);
-      const data = await analyzeBatchWithLocalVlm(compressed, store.categories, targetModel);
-      const cnt = await applyVisionItems(data, prevLocalItems);
-      if (cnt > 0) {
-        const sec = data.elapsedMs ? `（${(data.elapsedMs / 1000).toFixed(1)}s）` : '';
-        showToast(`${data.model} 识别完成：${cnt} 件商品${sec}`, 'success');
+      const compressed = await compressDataUrl(photoPreview.value, 840, 0.86);
+      const firstOcr = prevLocalItems[0]?.ocrText || '';
+      const firstBc = prevLocalItems[0]?.barcode || '';
+      const single = await identifySingleItemWithLocalVlm(
+        compressed,
+        firstOcr,
+        firstBc,
+        store.categories,
+        targetModel
+      );
+      aiModelUsed.value = single.applied
+        ? `单品高清精修 · ${formatVlmShortName(targetModel)}`
+        : `单品精修 · ${formatVlmShortName(targetModel)}（未生效）`;
+      if (!single.applied) {
+        vlmNotice.value = `离线大模型未返回有效格式${single.rawPreview ? `（${single.rawPreview}）` : ''}`;
+        showToast(vlmNotice.value, 'info', 3800);
+      } else if (!single.ok || !single.name) {
+        vlmNotice.value = '离线大模型判断当前画面不是待上架零售商品';
+        showToast(vlmNotice.value, 'info', 3400);
+      } else {
+        const matchedCat = store.categories.find((c) => c === single.cat) || '';
+        const suggestedCat = matchedCat ? '' : single.cat;
+        const emb = prevLocalItems[0]?.embedding || (await extractProductEmbedding(compressed)) || [];
+        items.value = [{
+          index: 1,
+          confidence: 0.92,
+          box: { x: 0.05, y: 0.05, w: 0.9, h: 0.9 },
+          originalBox: { x: 0.05, y: 0.05, w: 0.9, h: 0.9 },
+          cropBase64: compressed,
+          sampleBase64List: [],
+          embedding: emb,
+          name: single.name,
+          candidates: [single.name],
+          category: matchedCat,
+          suggestedCategory: suggestedCat,
+          categorySource: matchedCat ? 'ai-exact' : 'ai-suggest',
+          barcode: firstBc,
+          attrs: single.spec ? [{ key: '规格', value: single.spec }] : [],
+          price: '',
+          purchasePrice: '',
+          selected: true,
+          duplicate: null,
+          rawLineCount: 1,
+        }];
+        activeIndex.value = 1;
+        flushSaveDraft();
+        const sec = single.elapsedMs ? `（${(single.elapsedMs / 1000).toFixed(1)}s）` : '';
+        showToast(`离线 ${formatVlmShortName(targetModel)} 识别完成：${single.name}${sec}`, 'success');
       }
     }
   } catch (err) {
-    showToast(err?.message || '离线大模型精修失败，已保留高清框选结果', 'error', 3600);
+    vlmNotice.value = `离线大模型运行失败：${err?.message || '可能是手机剩余内存不足，建议先清理后台或改用 4B/8B 模型'}`;
+    showToast(vlmNotice.value, 'error', 4200);
   } finally {
     aiAnalyzing.value = false;
     recognizing.value = false;
@@ -1354,7 +1416,7 @@ async function saveSelectedItems() {
       const sampleBlobs = Array.isArray(it.sampleBase64List)
         ? it.sampleBase64List.map((s) => (s ? dataUrlToBlob(s) : null)).filter(Boolean)
         : [];
-      await upsertGoods(
+      const savedGoods = await upsertGoods(
         {
           name: String(it.name || '').trim(),
           code: String(it.barcode || '').trim(),
@@ -1367,6 +1429,36 @@ async function saveSelectedItems() {
         cropBlob,
         sampleBlobs
       );
+      // 自动沉淀 PP-ShiTuV2 多角度商品视觉指纹到本地库，供后续以图搜图与视频拿取计价复用
+      try {
+        const vectors = [];
+        if (Array.isArray(it.embedding) && it.embedding.length >= 64) {
+          vectors.push(it.embedding);
+        } else if (it.cropBase64) {
+          const coverVec = await extractProductEmbedding(it.cropBase64);
+          if (coverVec) vectors.push(coverVec);
+        }
+        if (Array.isArray(it.sampleBase64List)) {
+          for (const sampleImg of it.sampleBase64List) {
+            if (!sampleImg) continue;
+            const sVec = await extractProductEmbedding(sampleImg);
+            if (sVec) vectors.push(sVec);
+          }
+        }
+        if (vectors.length > 0) {
+          await upsertProductVectors(
+            store.currentStoreId || '',
+            {
+              id: savedGoods?.id || '',
+              name: String(it.name || '').trim(),
+              category: cat,
+              code: String(it.barcode || '').trim(),
+              price: Number(it.price) || 0,
+            },
+            vectors
+          );
+        }
+      } catch {}
       savedProgress.value += 1;
     }
     showToast(`已成功批量上架 ${chosen.length} 件商品到对应分类`, 'success', 3200);
