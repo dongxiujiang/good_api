@@ -123,11 +123,27 @@ public class LocalVlmEngine {
         ));
         MODELS.put("qwen3-vl-4b", new ModelSpec(
                 "qwen3-vl-4b",
-                "Qwen3-VL-4B（旗舰版）",
+                "Qwen3-VL-4B（均衡版）",
                 "MNN/Qwen3-VL-4B-Instruct-MNN",
-                "约 3.0 GB · 12GB+ 旗舰机推荐，中文包装与复杂货架最接近在线 AI",
-                "小米15推荐",
+                "约 3.0 GB · 速度与精度均衡，日常快速识别",
+                "均衡",
                 2960L * 1024L * 1024L
+        ));
+        MODELS.put("qwen3-vl-8b", new ModelSpec(
+                "qwen3-vl-8b",
+                "Qwen3-VL-8B（旗舰版）",
+                "MNN/Qwen3-VL-8B-Instruct-MNN",
+                "约 5.1 GB · 12GB 内存旗舰机推荐，中文商品识别与复杂货架理解大幅跃升",
+                "12GB推荐",
+                5455L * 1024L * 1024L
+        ));
+        MODELS.put("qwen3.5-9b", new ModelSpec(
+                "qwen3.5-9b",
+                "Qwen3.5-9B（顶配版）",
+                "MNN/Qwen3.5-9B-MNN",
+                "约 6.8 GB · 最新一代 9B 顶配多模态（12GB 机建议清理后台后使用）",
+                "顶配",
+                7280L * 1024L * 1024L
         ));
     }
 
@@ -789,11 +805,12 @@ public class LocalVlmEngine {
         if (!tmpDir.exists()) tmpDir.mkdirs();
 
         if (!modelId.equals(loadedModelId)) {
-            int threads = Math.min(6, Math.max(4, Runtime.getRuntime().availableProcessors() / 2));
+            int cores = Runtime.getRuntime().availableProcessors();
+            int threads = cores >= 8 ? 6 : Math.max(4, cores - 2);
             boolean ok = nativeLoadModel(cfgFile.getAbsolutePath(), tmpDir.getAbsolutePath(), threads);
             if (!ok) {
                 loadedModelId = null;
-                throw new IllegalStateException("加载离线模型失败，可能是手机剩余内存不足，请尝试切换到 2B 轻量版");
+                throw new IllegalStateException("加载离线模型失败，可能是手机剩余内存不足，建议先清理后台或切换小一号模型");
             }
             loadedModelId = modelId;
         }

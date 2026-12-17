@@ -5,7 +5,7 @@ const path = require('path');
 
 const distDir = path.resolve(process.argv[2] || path.join(__dirname, '..', 'web', 'dist'));
 const outDir = path.resolve(process.argv[3] || path.join(__dirname, '..', 'bundled-apk'));
-const baseVersion = process.env.APP_VERSION || '2.2.1';
+const baseVersion = process.env.APP_VERSION || '2.2.2';
 const commit = (process.env.GITHUB_SHA || process.env.BUILD_COMMIT || '').slice(0, 7);
 
 if (!fs.existsSync(path.join(distDir, 'index.html'))) {
@@ -32,7 +32,7 @@ const meta = {
   sha256,
   size: buf.length,
   builtAt: new Date().toISOString(),
-  notes: process.env.OTA_NOTES || '离线大模型升级为三合一接力（高清YOLO框选+高清PP-OCRv5读字+4B单次SoM融合精修），大幅提升速度与准确率',
+  notes: process.env.OTA_NOTES || '新增 Qwen3-VL-8B（5.1GB）与 Qwen3.5-9B（6.8GB）旗舰离线模型，骁龙8至尊版6线程推理加速',
 };
 
 fs.writeFileSync(path.join(outDir, 'ota-meta.json'), JSON.stringify(meta, null, 2), 'utf-8');

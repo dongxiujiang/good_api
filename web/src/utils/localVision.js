@@ -824,9 +824,26 @@ export async function renderAnnotatedImage(dataUrl, items = [], maxSide = 1280, 
 // 离线视觉大模型（MNN-LLM: Qwen3-VL-2B / 4B）与默认模式偏好
 // =========================
 const VISION_PREFS_KEY = 'dongxiu_vision_prefs_v1';
+const VLM_MODEL_IDS = ['qwen3-vl-2b', 'qwen3-vl-4b', 'qwen3-vl-8b', 'qwen3.5-9b'];
+
+export function formatVlmShortName(modelId) {
+  if (modelId === 'qwen3.5-9b') return '9B';
+  if (modelId === 'qwen3-vl-8b') return '8B';
+  if (modelId === 'qwen3-vl-4b') return '4B';
+  if (modelId === 'qwen3-vl-2b') return '2B';
+  return '大模型';
+}
+
+export function formatVlmLabel(modelId) {
+  if (modelId === 'qwen3.5-9b') return 'Qwen3.5-9B';
+  if (modelId === 'qwen3-vl-8b') return 'Qwen3-VL-8B';
+  if (modelId === 'qwen3-vl-4b') return 'Qwen3-VL-4B';
+  if (modelId === 'qwen3-vl-2b') return 'Qwen3-VL-2B';
+  return '离线大模型';
+}
 
 export function getVisionPrefs() {
-  const fallback = { defaultMode: 'online', preferredVlmModel: 'qwen3-vl-4b' };
+  const fallback = { defaultMode: 'online', preferredVlmModel: 'qwen3-vl-8b' };
   try {
     const raw = localStorage.getItem(VISION_PREFS_KEY);
     if (!raw) return fallback;
@@ -834,7 +851,7 @@ export function getVisionPrefs() {
     const mode = ['online', 'offline-vlm', 'offline-fast'].includes(parsed?.defaultMode)
       ? parsed.defaultMode
       : fallback.defaultMode;
-    const model = ['qwen3-vl-2b', 'qwen3-vl-4b'].includes(parsed?.preferredVlmModel)
+    const model = VLM_MODEL_IDS.includes(parsed?.preferredVlmModel)
       ? parsed.preferredVlmModel
       : fallback.preferredVlmModel;
     return { defaultMode: mode, preferredVlmModel: model };
@@ -870,10 +887,28 @@ export async function getVlmModelsStatus() {
         },
         {
           id: 'qwen3-vl-4b',
-          name: 'Qwen3-VL-4B（旗舰版）',
-          subtitle: '约 3.0 GB · 12GB+ 旗舰机推荐，中文包装与复杂货架最接近在线 AI',
-          recommendTag: '小米15推荐',
+          name: 'Qwen3-VL-4B（均衡版）',
+          subtitle: '约 3.0 GB · 速度与精度均衡，日常快速识别',
+          recommendTag: '均衡',
           approxBytes: 2960 * 1024 * 1024,
+          downloaded: false,
+          diskBytes: 0,
+        },
+        {
+          id: 'qwen3-vl-8b',
+          name: 'Qwen3-VL-8B（旗舰版）',
+          subtitle: '约 5.1 GB · 12GB 内存旗舰机推荐，中文商品识别与复杂货架理解大幅跃升',
+          recommendTag: '12GB推荐',
+          approxBytes: 5455 * 1024 * 1024,
+          downloaded: false,
+          diskBytes: 0,
+        },
+        {
+          id: 'qwen3.5-9b',
+          name: 'Qwen3.5-9B（顶配版）',
+          subtitle: '约 6.8 GB · 最新一代 9B 顶配多模态（12GB 机建议清理后台后使用）',
+          recommendTag: '顶配',
+          approxBytes: 7280 * 1024 * 1024,
           downloaded: false,
           diskBytes: 0,
         },
@@ -996,10 +1031,11 @@ ${catHint}
 4. 只返回严格 JSON，不要任何解释文字或 markdown：
 {"scene":"一句话描述画面","items":[{"name":"商品名","category":"分类","specs":[{"key":"规格","value":"550ml"}],"bbox_2d":[100,200,500,450],"confidence":0.95}]}`;
 
+  const promptPrefix = modelId === 'qwen3.5-9b' ? '/no_think\n' : '';
   const rawRes = await LocalVision.analyzeImageWithVlm({
     imageBase64: imageDataUrl,
     modelId,
-    prompt,
+    prompt: promptPrefix + prompt,
     maxTokens: 2048,
   });
 
@@ -1042,7 +1078,7 @@ ${catHint}
 
   return {
     scene: String(parsed.scene || '').trim(),
-    model: modelId === 'qwen3-vl-2b' ? '离线 Qwen3-VL-2B' : '离线 Qwen3-VL-4B',
+    model: `离线 ${formatVlmLabel(modelId)}`,
     elapsedMs: Number(rawRes?.elapsedMs || 0),
     items,
   };
@@ -1083,10 +1119,11 @@ ${catHint}
 只返回严格 JSON，不要解释或 markdown，不要输出坐标：
 {"items":[{"i":1,"ok":true,"name":"商品名","cat":"饮料","spec":"500ml"},{"i":2,"ok":false}]}`;
 
+  const promptPrefix = modelId === 'qwen3.5-9b' ? '/no_think\n' : '';
   const rawRes = await LocalVision.analyzeImageWithVlm({
     imageBase64: annotatedUrl,
     modelId,
-    prompt,
+    prompt: promptPrefix + prompt,
     maxTokens: 1024,
   });
 
@@ -1130,7 +1167,7 @@ ${catHint}
   }
 
   return {
-    model: `${modelId === 'qwen3-vl-2b' ? '离线三合一 · 2B' : '离线三合一 · 4B'}`,
+    model: `离线三合一 · ${formatVlmShortName(modelId)}`,
     elapsedMs: Number(rawRes?.elapsedMs || 0),
     refinedCount: byIdx.size,
     items: refined,

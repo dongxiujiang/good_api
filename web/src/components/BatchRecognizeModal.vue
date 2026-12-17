@@ -436,6 +436,8 @@ import {
   getVlmModelsStatus,
   analyzeBatchWithLocalVlm,
   refineBatchWithLocalVlm,
+  formatVlmShortName,
+  formatVlmLabel,
 } from '../utils/localVision.js';
 
 const props = defineProps({
@@ -496,9 +498,9 @@ const hasAnyDownloadedVlm = computed(() => (vlmStatus.value.models || []).some((
 const downloadedVlmShort = computed(() => {
   const list = vlmStatus.value.models || [];
   const pref = list.find((m) => m.id === visionPrefs.value.preferredVlmModel && m.downloaded);
-  if (pref) return pref.id === 'qwen3-vl-4b' ? '4B' : '2B';
+  if (pref) return formatVlmShortName(pref.id);
   const any = list.find((m) => m.downloaded);
-  if (any) return any.id === 'qwen3-vl-4b' ? '4B' : '2B';
+  if (any) return formatVlmShortName(any.id);
   return '';
 });
 const currentModeBadge = computed(() => {
@@ -991,7 +993,7 @@ async function runLocalVlmWholeImageAnalysis(explicitModelId = '') {
   aiAnalyzing.value = true;
   const hasLocalBoxes = items.value.length > 0 && !fallbackWholeImage.value;
   recognizing.value = !hasLocalBoxes;
-  recognizingText.value = `正在使用离线 ${targetModel === 'qwen3-vl-4b' ? 'Qwen3-VL-4B' : 'Qwen3-VL-2B'} 精修...`;
+  recognizingText.value = `正在使用离线 ${formatVlmLabel(targetModel)} 精修...`;
   recognizingSubtext.value = hasLocalBoxes
     ? '结合高清包装文字与货架框选，正在规范品名、分类并剔除杂物'
     : '完全断网在手机本地推理，请稍候';

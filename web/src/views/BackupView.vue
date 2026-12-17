@@ -60,7 +60,7 @@
         </button>
       </div>
 
-      <div class="vlm-section-label" style="margin-top: 14px">可选下载离线视觉大模型（Qwen3-VL）</div>
+      <div class="vlm-section-label" style="margin-top: 14px">可选下载离线视觉大模型（Qwen3-VL / Qwen3.5）</div>
       <div v-if="!isNativeApp" class="vlm-warn-tip">
         离线视觉大模型仅支持在安卓客户端内下载与运行，网页端默认使用在线 AI。
       </div>
@@ -263,6 +263,8 @@ import {
   cancelVlmDownload,
   deleteVlmModel,
   requestPersistentModelStorage,
+  formatVlmShortName,
+  formatVlmLabel,
 } from '../utils/localVision.js';
 
 const isNativeApp = Capacitor.isNativePlatform();
@@ -296,9 +298,9 @@ function formatSpeed(bps) {
 const downloadedVlmShort = computed(() => {
   const list = vlmStatus.value.models || [];
   const pref = list.find((m) => m.id === visionPrefs.value.preferredVlmModel && m.downloaded);
-  if (pref) return pref.id === 'qwen3-vl-4b' ? '4B' : '2B';
+  if (pref) return formatVlmShortName(pref.id);
   const any = list.find((m) => m.downloaded);
-  if (any) return any.id === 'qwen3-vl-4b' ? '4B' : '2B';
+  if (any) return formatVlmShortName(any.id);
   return '';
 });
 
@@ -328,14 +330,14 @@ function setDefaultMode(mode) {
 
 function selectPreferredVlm(modelId) {
   visionPrefs.value = saveVisionPrefs({ preferredVlmModel: modelId, defaultMode: 'offline-vlm' });
-  showToast(`已设为默认离线模型：${modelId === 'qwen3-vl-4b' ? 'Qwen3-VL-4B' : 'Qwen3-VL-2B'}`, 'success');
+  showToast(`已设为默认离线模型：${formatVlmLabel(modelId)}`, 'success');
 }
 
 async function onScanLocalModels() {
   await refreshVlmStatus();
   const ready = (vlmStatus.value.models || []).filter((m) => m.downloaded);
   if (ready.length > 0) {
-    showToast(`已检测到本地离线模型：${ready.map((m) => m.id === 'qwen3-vl-4b' ? '4B' : '2B').join(' / ')}`, 'success');
+    showToast(`已检测到本地离线模型：${ready.map((m) => formatVlmShortName(m.id)).join(' / ')}`, 'success');
   } else {
     showToast('暂未扫描到已下载的离线模型', 'info');
   }
