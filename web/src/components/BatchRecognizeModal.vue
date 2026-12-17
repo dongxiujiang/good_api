@@ -257,11 +257,12 @@
       <!-- 退出草稿二次确认弹窗 -->
       <div v-if="showExitConfirm" class="exit-confirm-mask" @click.self="showExitConfirm = false">
         <div class="exit-confirm-card">
-          <div class="exit-confirm-title">退出拍照识别草稿？</div>
-          <div class="exit-confirm-msg">退出后将清空当前未入库的识别草稿，下次不再自动恢复。</div>
-          <div class="exit-confirm-actions">
+          <div class="exit-confirm-title">离开拍照识别页？</div>
+          <div class="exit-confirm-msg">选择「保存并返回」可在下次点「一拍多识」时继续编辑当前草稿。</div>
+          <div class="exit-confirm-actions-col">
+            <button type="button" class="btn btn-primary" @click="confirmSaveAndClose">保存并返回</button>
+            <button type="button" class="btn exit-confirm-danger" @click="confirmDiscardAndClose">不保存返回</button>
             <button type="button" class="btn btn-outline" @click="showExitConfirm = false">继续编辑</button>
-            <button type="button" class="btn exit-confirm-danger" @click="confirmDiscardAndClose">退出不保存</button>
           </div>
         </div>
       </div>
@@ -586,6 +587,17 @@ async function closeModal() {
   }
   clearTimeout(draftSaveTimer);
   await clearBatchDraft();
+  emit('close');
+}
+
+async function confirmSaveAndClose() {
+  showExitConfirm.value = false;
+  clearTimeout(draftSaveTimer);
+  const snap = buildDraftSnapshot();
+  if (snap) {
+    await saveBatchDraft(snap);
+    showToast('已保存识别草稿，下次点「一拍多识」可继续编辑', 'info', 2400);
+  }
   emit('close');
 }
 

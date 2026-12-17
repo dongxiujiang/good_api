@@ -2460,13 +2460,14 @@ input:-webkit-autofill {
   margin-bottom: 18px;
 }
 
-.exit-confirm-actions {
+.exit-confirm-actions-col {
   display: flex;
-  gap: 10px;
+  flex-direction: column;
+  gap: 8px;
 }
 
-.exit-confirm-actions .btn {
-  flex: 1;
+.exit-confirm-actions-col .btn {
+  width: 100%;
 }
 
 .exit-confirm-danger {

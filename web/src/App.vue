@@ -162,13 +162,12 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, onMounted } from 'vue';
+import { ref, computed, onMounted } from 'vue';
 import { Capacitor } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
 import { Package, PlusCircle, ShoppingCart, Cloud, Store, User, ChevronDown, Share2 } from 'lucide-vue-next';
 import { store, initStore, openAddPage, getCurrentStore, switchStore, refreshServerState, showToast } from './utils/store.js';
 import { initOta } from './utils/ota.js';
-import { getBatchDraftScope, loadBatchDraft } from './utils/batchDraft.js';
 import PublicShopView from './views/PublicShopView.vue';
 import LandingView from './views/LandingView.vue';
 import GoodsView from './views/GoodsView.vue';
@@ -185,7 +184,6 @@ const showShareModal = ref(false);
 const showAccountModal = ref(false);
 const showStoreSheet = ref(false);
 const publicShopRef = ref(null);
-let lastDraftCheckedScope = '';
 
 function parsePublicShareRoute() {
   if (typeof window === 'undefined') return { code: '', preview: false };
@@ -279,22 +277,6 @@ async function onStoreSheetSelect(item) {
     await switchStore(item.storeId);
   }
 }
-
-watch(
-  () => [store.ready, store.user?.id || '', store.currentStoreId || '', store.offlineGuestMode, publicShareCode.value],
-  async ([ready, uid, sid, guest, shareCode]) => {
-    if (!ready || shareCode || (!uid && !guest) || store.batchRecognizeOpen) return;
-    const scope = getBatchDraftScope(store);
-    if (lastDraftCheckedScope === scope) return;
-    lastDraftCheckedScope = scope;
-    const draft = await loadBatchDraft(scope);
-    if (draft) {
-      store.activeTab = 'goods';
-      store.batchRecognizeOpen = true;
-    }
-  },
-  { immediate: true }
-);
 
 onMounted(() => {
   if (!publicShareCode.value) {
