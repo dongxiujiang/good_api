@@ -32,7 +32,7 @@ const meta = {
   sha256,
   size: buf.length,
   builtAt: new Date().toISOString(),
-  notes: process.env.OTA_NOTES || '支持启动静默热更新、离线模型卸载保留与自动检测、6线程加速下载、设置页重构',
+  notes: process.env.OTA_NOTES || '离线大模型升级为三合一接力（高清YOLO框选+高清PP-OCRv5读字+4B单次SoM融合精修），大幅提升速度与准确率',
 };
 
 fs.writeFileSync(path.join(outDir, 'ota-meta.json'), JSON.stringify(meta, null, 2), 'utf-8');

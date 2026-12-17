@@ -1048,3 +1048,92 @@ ${catHint}
   };
 }
 
+/**
+ * 离线三合一接力（YOLO 高清找框 + PP-OCRv5 高清读字 + 端侧 VLM 单次 SoM 融合精修）：
+ * 彻底绕开端侧视觉编码器 420×420 整图压糊小字与坐标漂移的瓶颈，同时把推理耗时压缩到单次短 JSON。
+ */
+export async function refineBatchWithLocalVlm(imageDataUrl, localItems = [], existingCategories = [], modelId = 'qwen3-vl-4b') {
+  if (!Capacitor.isNativePlatform()) {
+    throw new Error('离线视觉大模型仅在安卓客户端可用');
+  }
+  const candidates = (localItems || []).slice(0, 30);
+  if (candidates.length === 0) {
+    return await analyzeBatchWithLocalVlm(imageDataUrl, existingCategories, modelId);
+  }
+
+  // 在图上标出 #1, #2... 编号绿框，作为 4B 的全局视觉锚点
+  const annotatedUrl = await renderAnnotatedImage(imageDataUrl, candidates, 840, 0.85);
+
+  const ocrLines = candidates.map((it) => {
+    const ocr = String(it.ocrText || it.name || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 64);
+    const bc = it.barcode ? ` 条码:${it.barcode}` : '';
+    return `#${it.index} OCR:"${ocr || '无文字'}"${bc}`;
+  }).join('\n');
+
+  const catHint = existingCategories.length > 0
+    ? `优先分类：[${existingCategories.slice(0, 30).join('、')}]，不匹配给2-4字常见零售分类。`
+    : '分类给2-4字常见零售分类（如饮料、零食、日化、烟酒、粮油调味、方便速食）。';
+
+  const prompt = `你是零售商品建档审核专家。图中已用绿框标出 #1 到 #${candidates.length}，下方是每个框高清识别出的包装文字：
+${ocrLines}
+${catHint}
+任务：逐个审核 #1~#${candidates.length}：
+1. 若不是实体商品（如电脑、显示器、键盘、鼠标、桌面、货架、手、价签、纯背景），或与前面编号完全同款重复，设 ok:false。
+2. 若是商品，结合高清 OCR 文字和画面整理出规范中文商品名 name（品牌+品名+口味/规格，严禁脱离 OCR 乱编无关品牌）、分类 cat、规格 spec（如 500ml，无则留空）。
+只返回严格 JSON，不要解释或 markdown，不要输出坐标：
+{"items":[{"i":1,"ok":true,"name":"商品名","cat":"饮料","spec":"500ml"},{"i":2,"ok":false}]}`;
+
+  const rawRes = await LocalVision.analyzeImageWithVlm({
+    imageBase64: annotatedUrl,
+    modelId,
+    prompt,
+    maxTokens: 1024,
+  });
+
+  const parsed = parseVlmJsonWithRescue(rawRes?.rawText || '');
+  const vlmList = Array.isArray(parsed?.items) ? parsed.items : [];
+  const byIdx = new Map();
+  for (const row of vlmList) {
+    const idx = Number(row?.i ?? row?.index);
+    if (Number.isFinite(idx) && idx > 0) byIdx.set(idx, row);
+  }
+
+  const seenNames = new Set();
+  const refined = [];
+  for (const orig of candidates) {
+    const row = byIdx.get(orig.index);
+    if (row && row.ok === false) {
+      continue;
+    }
+    const rawName = String(row?.name || orig.name || '').trim();
+    if (!rawName || VLM_DISTRACTOR_RE.test(rawName)) {
+      if (row) continue;
+    }
+    const normKey = rawName.toLowerCase().replace(/\s+/g, '');
+    if (normKey && seenNames.has(normKey)) {
+      continue;
+    }
+    if (normKey) seenNames.add(normKey);
+
+    const rawCat = String(row?.cat || row?.category || orig.category || '').trim();
+    const specVal = String(row?.spec || '').trim();
+    const specs = specVal
+      ? [{ key: '规格', value: specVal }]
+      : (Array.isArray(orig.specs) ? orig.specs : []);
+
+    refined.push({
+      ...orig,
+      name: rawName || orig.name || '',
+      rawCategory: rawCat,
+      specs,
+    });
+  }
+
+  return {
+    model: `${modelId === 'qwen3-vl-2b' ? '离线三合一 · 2B' : '离线三合一 · 4B'}`,
+    elapsedMs: Number(rawRes?.elapsedMs || 0),
+    refinedCount: byIdx.size,
+    items: refined,
+  };
+}
+

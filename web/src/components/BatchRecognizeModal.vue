@@ -435,6 +435,7 @@ import {
   saveVisionPrefs,
   getVlmModelsStatus,
   analyzeBatchWithLocalVlm,
+  refineBatchWithLocalVlm,
 } from '../utils/localVision.js';
 
 const props = defineProps({
@@ -835,25 +836,17 @@ async function processImageBlob(fileOrBlob) {
 
   if (mode === 'offline-vlm') {
     const readyVlm = getReadyVlmModelId();
-    if (readyVlm) {
-      try {
-        const dataUrl = await blobToDataUrl(fileOrBlob);
-        photoPreview.value = await compressDataUrl(dataUrl, 1400, 0.88);
-        recognizing.value = false;
-        await runLocalVlmWholeImageAnalysis(readyVlm);
-        return;
-      } catch (err) {
-        errorMsg.value = `离线大模型识别失败：${err?.message || err}`;
-        recognizing.value = false;
-        return;
-      }
-    } else {
+    if (!readyVlm) {
       showToast('尚未下载离线大模型，先用极速框选识别（可前往「设置」页下载 2B/4B）', 'info', 3600);
     }
   }
 
-  recognizingText.value = '正在离线框选并逐件识别商品...';
-  recognizingSubtext.value = '极速本地模型约 0.5–2 秒完成';
+  recognizingText.value = mode === 'offline-vlm'
+    ? '第 1 步：高清框选商品并读取包装文字...'
+    : '正在离线框选并逐件识别商品...';
+  recognizingSubtext.value = mode === 'offline-vlm'
+    ? '先用高清 YOLO + OCR 锁定每个商品，再交由离线大模型精修'
+    : '极速本地模型约 0.5–2 秒完成';
   try {
     const res = await recognizeAllGoodsLocally(fileOrBlob, {
       storeCategories: store.categories,
@@ -878,6 +871,14 @@ async function processImageBlob(fileOrBlob) {
     items.value = enhancedItems;
     activeIndex.value = enhancedItems[0]?.index || 0;
     flushSaveDraft();
+    recognizing.value = false;
+
+    const readyVlm = mode === 'offline-vlm' ? getReadyVlmModelId() : '';
+    if (readyVlm) {
+      await runLocalVlmWholeImageAnalysis(readyVlm);
+      return;
+    }
+
     const namedCount = res.items.filter((i) => i.name).length;
     if (res.items.length > 0 && namedCount > 0) {
       showToast(`已识别出 ${res.items.length} 件商品（${namedCount} 件已提取品名）`, 'success');
@@ -983,25 +984,62 @@ async function runLocalVlmWholeImageAnalysis(explicitModelId = '') {
   if (!photoPreview.value || aiAnalyzing.value) return;
   const targetModel = explicitModelId || getReadyVlmModelId();
   if (!targetModel) {
-    showToast('请先在模型管理中下载 Qwen3-VL 离线大模型', 'info', 3000);
-    openVlmManager();
+    showToast('请先前往「设置」页下载 Qwen3-VL 离线大模型', 'info', 3000);
+    goToVlmSettings();
     return;
   }
   aiAnalyzing.value = true;
-  recognizing.value = items.value.length === 0;
-  recognizingText.value = `正在使用离线 ${targetModel === 'qwen3-vl-4b' ? 'Qwen3-VL-4B' : 'Qwen3-VL-2B'} 识别...`;
-  recognizingSubtext.value = '完全断网在手机本地推理，首次加载约需 5–15 秒';
+  const hasLocalBoxes = items.value.length > 0 && !fallbackWholeImage.value;
+  recognizing.value = !hasLocalBoxes;
+  recognizingText.value = `正在使用离线 ${targetModel === 'qwen3-vl-4b' ? 'Qwen3-VL-4B' : 'Qwen3-VL-2B'} 精修...`;
+  recognizingSubtext.value = hasLocalBoxes
+    ? '结合高清包装文字与货架框选，正在规范品名、分类并剔除杂物'
+    : '完全断网在手机本地推理，请稍候';
+  if (hasLocalBoxes) {
+    showToast('高清框选已完成，离线大模型正在结合文字精修品名...', 'info', 2600);
+  }
   try {
     const prevLocalItems = [...items.value];
-    const compressed = await compressDataUrl(photoPreview.value, 1024, 0.86);
-    const data = await analyzeBatchWithLocalVlm(compressed, store.categories, targetModel);
-    const cnt = await applyVisionItems(data, prevLocalItems);
-    if (cnt > 0) {
-      const sec = data.elapsedMs ? `（${(data.elapsedMs / 1000).toFixed(1)}s）` : '';
-      showToast(`${data.model} 识别完成：${cnt} 件商品${sec}`, 'success');
+    if (hasLocalBoxes) {
+      const res = await refineBatchWithLocalVlm(photoPreview.value, prevLocalItems, store.categories, targetModel);
+      aiModelUsed.value = res.model || '离线三合一';
+      const mapped = (res.items || []).map((it, idx) => {
+        const rawCat = String(it.rawCategory || it.category || '').trim();
+        const matchedCat = store.categories.find((c) => c === rawCat) || '';
+        const suggestedCat = matchedCat ? '' : rawCat;
+        const duplicate = Boolean(
+          it.name &&
+          store.goodsList.some((g) => String(g.name || '').trim().toLowerCase() === it.name.toLowerCase())
+        );
+        return {
+          ...it,
+          index: idx + 1,
+          category: matchedCat,
+          suggestedCategory: suggestedCat,
+          duplicate,
+          selected: !duplicate && Boolean(it.name),
+        };
+      });
+      if (mapped.length > 0) {
+        items.value = mapped;
+        activeIndex.value = mapped[0]?.index || 0;
+        flushSaveDraft();
+        const sec = res.elapsedMs ? `（${(res.elapsedMs / 1000).toFixed(1)}s）` : '';
+        showToast(`${res.model} 精修完成：保留 ${mapped.length} 件商品${sec}`, 'success');
+      } else {
+        showToast('离线大模型未返回有效精修结果，已保留高清框选与识字结果', 'info', 3000);
+      }
+    } else {
+      const compressed = await compressDataUrl(photoPreview.value, 1024, 0.86);
+      const data = await analyzeBatchWithLocalVlm(compressed, store.categories, targetModel);
+      const cnt = await applyVisionItems(data, prevLocalItems);
+      if (cnt > 0) {
+        const sec = data.elapsedMs ? `（${(data.elapsedMs / 1000).toFixed(1)}s）` : '';
+        showToast(`${data.model} 识别完成：${cnt} 件商品${sec}`, 'success');
+      }
     }
   } catch (err) {
-    showToast(err?.message || '离线大模型识别失败', 'error', 3600);
+    showToast(err?.message || '离线大模型精修失败，已保留高清框选结果', 'error', 3600);
   } finally {
     aiAnalyzing.value = false;
     recognizing.value = false;
