@@ -196,7 +196,7 @@ public class LocalVisionPlugin extends Plugin {
             return;
         }
         final float confThresh = call.getFloat("confThreshold", 0.25f);
-        final int maxItems = Math.max(1, Math.min(60, call.getInt("maxItems", 45)));
+        final int maxItems = Math.max(1, Math.min(100, call.getInt("maxItems", 80)));
 
         executor.execute(() -> {
             Bitmap bitmap = null;

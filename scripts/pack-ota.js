@@ -5,7 +5,7 @@ const path = require('path');
 
 const distDir = path.resolve(process.argv[2] || path.join(__dirname, '..', 'web', 'dist'));
 const outDir = path.resolve(process.argv[3] || path.join(__dirname, '..', 'bundled-apk'));
-const baseVersion = process.env.APP_VERSION || '2.1.0';
+const baseVersion = process.env.APP_VERSION || '2.1.1';
 const commit = (process.env.GITHUB_SHA || process.env.BUILD_COMMIT || '').slice(0, 7);
 
 if (!fs.existsSync(path.join(distDir, 'index.html'))) {

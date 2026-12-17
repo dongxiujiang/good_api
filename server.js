@@ -1302,9 +1302,10 @@ app.post('/api/vision/analyze-batch', requireAuth, async (req, res) => {
     const prompt = `你是专业零售/便利店商品上架识别专家。请仔细观察照片，找出画面中所有真正需要上架的待售商品或日用品，严格遵守以下规则：
 1. **严格忽略背景与办公设备**：笔记本电脑、显示器/屏幕、键盘、鼠标、电源适配器/充电器、网线/数据线、插线板、桌子、椅子、人手/人物，绝对不要列为商品。
 2. **准确命名，严禁编造**：优先准确读取包装上真实印刷的品牌与品名（如「益达无糖口香糖」「嘉木东来 凤凰单丛茶」）；看不清文字的日用品用客观名称（如「黑色随行杯」「透明袋装抽纸」「橙色包装抽纸」「红绿包装零食袋」），绝不猜测不存在的品牌或口味。
-3. **分类建议**：${catHint}
-4. **精准定位**：为每件商品输出 0~1000 归一化边界框 bbox_2d=[xmin, ymin, xmax, ymax]（紧贴商品外边缘，不要框进旁边的电脑或杂物）。
-5. 仅输出严格 JSON（不要 Markdown 代码块或额外解释）：
+3. **货架同款去重合并**：如果货架上并排摆放着多瓶/多盒完全相同的商品（如一排同口味可乐、同款豆浆），**每款只输出画面中最清晰、最完整正面的 1 件代表商品**，不要重复列出同款；单张图最多输出 35 件最具代表性的不同商品。
+4. **分类建议**：${catHint}
+5. **精准定位**：为每件商品输出 0~1000 归一化边界框 bbox_2d=[xmin, ymin, xmax, ymax]（紧贴商品外边缘，不要框进旁边的电脑或杂物）。
+6. 仅输出严格 JSON（不要 Markdown 代码块或额外解释）：
 {
   "scene": "一句话概括照片整体内容",
   "items": [
@@ -1318,105 +1319,173 @@ app.post('/api/vision/analyze-batch', requireAuth, async (req, res) => {
   ]
 }`;
 
+    // 截断 JSON 容错抢救解析：即使超密集货架触发 token 上限，也能提取前面已完整输出的商品
+    function parseVisionJsonWithRescue(rawText) {
+      const cleaned = String(rawText || '')
+        .replace(/^```(?:json)?\s*/i, '')
+        .replace(/\s*```$/i, '')
+        .trim();
+      const s = cleaned.indexOf('{');
+      const e = cleaned.lastIndexOf('}');
+      if (s >= 0 && e > s) {
+        try {
+          return JSON.parse(cleaned.slice(s, e + 1));
+        } catch {}
+      }
+      if (s < 0) return null;
+      const body = cleaned.slice(s);
+      const sceneMatch = body.match(/"scene"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+      const scene = sceneMatch ? sceneMatch[1].replace(/\\"/g, '"') : '';
+      const itemsIdx = body.indexOf('"items"');
+      if (itemsIdx < 0) return null;
+      const arrStart = body.indexOf('[', itemsIdx);
+      if (arrStart < 0) return null;
+
+      const rescued = [];
+      let depth = 0;
+      let inStr = false;
+      let esc = false;
+      let objStart = -1;
+      for (let i = arrStart + 1; i < body.length; i++) {
+        const ch = body[i];
+        if (inStr) {
+          if (esc) esc = false;
+          else if (ch === '\\') esc = true;
+          else if (ch === '"') inStr = false;
+          continue;
+        }
+        if (ch === '"') {
+          inStr = true;
+        } else if (ch === '{') {
+          if (depth === 0) objStart = i;
+          depth++;
+        } else if (ch === '}') {
+          depth--;
+          if (depth === 0 && objStart >= 0) {
+            try {
+              const parsed = JSON.parse(body.slice(objStart, i + 1));
+              if (parsed && typeof parsed === 'object' && parsed.name) {
+                rescued.push(parsed);
+              }
+            } catch {}
+            objStart = -1;
+          }
+        } else if (ch === ']' && depth === 0) {
+          break;
+        }
+      }
+      return rescued.length > 0 ? { scene, items: rescued } : null;
+    }
+
+    const DISTRACTOR_NAME_RE = /^(笔记本电脑|笔记本|台式电脑|电脑|显示器|电脑屏幕|屏幕|键盘|鼠标|插线板|排插|电源适配器|充电器|数据线|网线|桌子|办公桌|椅子|人手|人物|手臂|手指)$/;
+
     let lastErr = '';
     for (const target of providerQueue) {
       const { url, apiKey, model } = target;
-      const controller = new AbortController();
-      const timeoutMs = 35000;
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      try {
-        const payload = {
-          model,
-          messages: [
-            {
-              role: 'user',
-              content: [
-                { type: 'image_url', image_url: { url: imageUrl } },
-                { type: 'text', text: prompt },
-              ],
-            },
-          ],
-          temperature: 0.1,
-          max_tokens: 1024,
-          enable_thinking: false,
-        };
-        const resp = await fetch(url, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${apiKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify(payload),
-          signal: controller.signal,
-        });
-        clearTimeout(timer);
-
-        const text = await resp.text();
-        if (!resp.ok) {
-          lastErr = `${model} HTTP ${resp.status}`;
-          continue;
-        }
-        const parsedResp = JSON.parse(text);
-        const content = String(parsedResp?.choices?.[0]?.message?.content || '').trim();
-        const cleaned = content
-          .replace(/^```(?:json)?\s*/i, '')
-          .replace(/\s*```$/i, '')
-          .trim();
-        const jsonStart = cleaned.indexOf('{');
-        const jsonEnd = cleaned.lastIndexOf('}');
-        if (jsonStart < 0 || jsonEnd <= jsonStart) {
-          lastErr = `${model} 返回内容非 JSON`;
-          continue;
-        }
-        const resultObj = JSON.parse(cleaned.slice(jsonStart, jsonEnd + 1));
-
-        const rawItems = Array.isArray(resultObj.items) ? resultObj.items : [];
-        const items = rawItems
-          .map((it, idx) => {
-            const name = String(it?.name || '').trim();
-            if (!name) return null;
-            const b = Array.isArray(it?.bbox_2d) && it.bbox_2d.length === 4 ? it.bbox_2d.map(Number) : null;
-            let box = { x: 0, y: 0, w: 1, h: 1 };
-            if (b && b.every((n) => Number.isFinite(n))) {
-              const xmin = Math.max(0, Math.min(1000, b[0])) / 1000;
-              const ymin = Math.max(0, Math.min(1000, b[1])) / 1000;
-              const xmax = Math.max(0, Math.min(1000, b[2])) / 1000;
-              const ymax = Math.max(0, Math.min(1000, b[3])) / 1000;
-              if (xmax > xmin + 0.02 && ymax > ymin + 0.02) {
-                box = { x: xmin, y: ymin, w: xmax - xmin, h: ymax - ymin };
-              }
-            }
-            let specs = Array.isArray(it?.specs)
-              ? it.specs
-                  .map((s) => ({ key: String(s?.key || '').trim(), value: String(s?.value || '').trim() }))
-                  .filter((s) => s.key && s.value)
-                  .slice(0, 6)
-              : [];
-            if (specs.length === 0 && typeof it?.spec === 'string' && it.spec.trim()) {
-              specs = [{ key: '规格', value: it.spec.trim() }];
-            }
-            return {
-              index: idx + 1,
-              name,
-              category: String(it?.category || '').trim(),
-              attrs: specs,
-              box,
-              confidence: Number(it?.confidence) || 0.9,
-            };
-          })
-          .filter(Boolean);
-
-        return res.json({
-          code: 0,
-          data: {
+      let attempt = 0;
+      while (attempt < 2) {
+        attempt++;
+        const controller = new AbortController();
+        const timeoutMs = 45000;
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          const payload = {
             model,
-            scene: String(resultObj.scene || '').trim(),
-            items,
-          },
-        });
-      } catch (err) {
-        clearTimeout(timer);
-        lastErr = `${model}: ${err?.name === 'AbortError' ? '请求超时' : err?.message || '调用失败'}`;
+            messages: [
+              {
+                role: 'user',
+                content: [
+                  { type: 'image_url', image_url: { url: imageUrl } },
+                  { type: 'text', text: prompt },
+                ],
+              },
+            ],
+            temperature: 0.1,
+            max_tokens: 4096,
+            enable_thinking: false,
+          };
+          const resp = await fetch(url, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${apiKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(payload),
+            signal: controller.signal,
+          });
+          clearTimeout(timer);
+
+          const text = await resp.text();
+          if (resp.status === 429 && attempt < 2) {
+            lastErr = `${model} HTTP 429`;
+            await new Promise((r) => setTimeout(r, 1200));
+            continue;
+          }
+          if (!resp.ok) {
+            lastErr = `${model} HTTP ${resp.status}`;
+            break;
+          }
+          const parsedResp = JSON.parse(text);
+          const content = String(parsedResp?.choices?.[0]?.message?.content || '').trim();
+          const resultObj = parseVisionJsonWithRescue(content);
+          if (!resultObj) {
+            lastErr = `${model} 返回内容非 JSON`;
+            break;
+          }
+
+          const rawItems = Array.isArray(resultObj.items) ? resultObj.items : [];
+          const seenNorm = new Set();
+          const items = rawItems
+            .map((it) => {
+              const name = String(it?.name || '').trim();
+              if (!name || DISTRACTOR_NAME_RE.test(name)) return null;
+              const norm = name.toLowerCase().replace(/\s+/g, '');
+              if (seenNorm.has(norm)) return null;
+              seenNorm.add(norm);
+              const b = Array.isArray(it?.bbox_2d) && it.bbox_2d.length === 4 ? it.bbox_2d.map(Number) : null;
+              let box = { x: 0, y: 0, w: 1, h: 1 };
+              if (b && b.every((n) => Number.isFinite(n))) {
+                const xmin = Math.max(0, Math.min(1000, b[0])) / 1000;
+                const ymin = Math.max(0, Math.min(1000, b[1])) / 1000;
+                const xmax = Math.max(0, Math.min(1000, b[2])) / 1000;
+                const ymax = Math.max(0, Math.min(1000, b[3])) / 1000;
+                if (xmax > xmin + 0.02 && ymax > ymin + 0.02) {
+                  box = { x: xmin, y: ymin, w: xmax - xmin, h: ymax - ymin };
+                }
+              }
+              let specs = Array.isArray(it?.specs)
+                ? it.specs
+                    .map((s) => ({ key: String(s?.key || '').trim(), value: String(s?.value || '').trim() }))
+                    .filter((s) => s.key && s.value)
+                    .slice(0, 6)
+                : [];
+              if (specs.length === 0 && typeof it?.spec === 'string' && it.spec.trim()) {
+                specs = [{ key: '规格', value: it.spec.trim() }];
+              }
+              return {
+                name,
+                category: String(it?.category || '').trim(),
+                attrs: specs,
+                box,
+                confidence: Number(it?.confidence) || 0.9,
+              };
+            })
+            .filter(Boolean)
+            .map((it, idx) => ({ index: idx + 1, ...it }));
+
+          return res.json({
+            code: 0,
+            data: {
+              model,
+              scene: String(resultObj.scene || '').trim(),
+              items,
+            },
+          });
+        } catch (err) {
+          clearTimeout(timer);
+          lastErr = `${model}: ${err?.name === 'AbortError' ? '请求超时' : err?.message || '调用失败'}`;
+          break;
+        }
       }
     }
 

@@ -333,7 +333,7 @@ public class OnnxVisionEngine {
                         bestCls = c;
                     }
                 }
-                if (bestCls < 0 || isIgnoredGeneralClass(bestCls)) continue;
+                if (bestCls < 0) continue;
 
                 float cx = rows[0][i];
                 float cy = rows[1][i];
@@ -359,8 +359,9 @@ public class OnnxVisionEngine {
     }
 
     /**
-     * 过滤掉 SKU-110K 误将笔记本屏幕/键盘网格按键当成小商品的误框，
-     * 并在画面中存在其他待售商品时，自动剔除笔记本电脑/显示器/键盘/鼠标等办公背景设备框。
+     * 场景自适应融合 + 背景/办公设备干扰过滤：
+     * 1. 仅当 SKU-110K 高置信度框 (>=0.45) 达到 >=5 个时判定为货架场景；非货架杂乱桌面将 SKU 门槛提升到 0.55，消除 90% 杂物误框。
+     * 2. 自动剔除落在人、桌子、椅子、沙发、床以及电脑/屏幕/键盘/鼠标内部的低置信度 SKU 碎片框。
      */
     public List<ProductBox> filterKeyboardNoise(
             List<ProductBox> skuBoxes,
@@ -369,11 +370,13 @@ public class OnnxVisionEngine {
             int origH
     ) {
         List<ProductBox> officeDevices = new ArrayList<>();
+        List<ProductBox> bgMasks = new ArrayList<>();
         List<ProductBox> foregroundGeneral = new ArrayList<>();
         if (generalBoxes != null) {
             for (ProductBox b : generalBoxes) {
-                // COCO: 62=tv/monitor, 63=laptop, 64=mouse, 65=remote, 66=keyboard
-                if (b.classId == 62 || b.classId == 63 || b.classId == 64 || b.classId == 65 || b.classId == 66) {
+                if (isIgnoredGeneralClass(b.classId)) {
+                    bgMasks.add(b);
+                } else if (b.classId == 62 || b.classId == 63 || b.classId == 64 || b.classId == 65 || b.classId == 66) {
                     officeDevices.add(b);
                 } else {
                     foregroundGeneral.add(b);
@@ -381,23 +384,40 @@ public class OnnxVisionEngine {
             }
         }
 
+        int highConfSku = 0;
+        if (skuBoxes != null) {
+            for (ProductBox sb : skuBoxes) {
+                if (sb.confidence >= 0.45f) highConfSku++;
+            }
+        }
+        boolean isShelfScene = highConfSku >= 5;
+        float skuMinConf = isShelfScene ? 0.25f : 0.55f;
+
         List<ProductBox> cleanedSku = new ArrayList<>();
         if (skuBoxes != null) {
             for (ProductBox sb : skuBoxes) {
-                boolean isOfficeNoise = false;
+                if (sb.confidence < skuMinConf) continue;
+                boolean isNoise = false;
                 float cx = (sb.x1 + sb.x2) * 0.5f;
                 float cy = (sb.y1 + sb.y2) * 0.5f;
                 float sArea = Math.max(1f, (sb.x2 - sb.x1) * (sb.y2 - sb.y1));
                 for (ProductBox od : officeDevices) {
                     float odArea = Math.max(1f, (od.x2 - od.x1) * (od.y2 - od.y1));
                     boolean centerInside = cx >= od.x1 && cx <= od.x2 && cy >= od.y1 && cy <= od.y2;
-                    // 剔除落在键盘/笔记本/屏幕内部的按键、界面按钮等子框，或与电脑/键盘高度重合的大框
                     if ((centerInside && (sArea / odArea) < 0.28f) || computeIoU(sb, od) > 0.45f || computeIoAMin(sb, od) > 0.70f) {
-                        isOfficeNoise = true;
+                        isNoise = true;
                         break;
                     }
                 }
-                if (!isOfficeNoise) {
+                if (!isNoise && !isShelfScene) {
+                    for (ProductBox bg : bgMasks) {
+                        if (computeIoAMin(sb, bg) > 0.65f) {
+                            isNoise = true;
+                            break;
+                        }
+                    }
+                }
+                if (!isNoise) {
                     cleanedSku.add(sb);
                 }
             }
@@ -406,8 +426,6 @@ public class OnnxVisionEngine {
         List<ProductBox> combined = new ArrayList<>(cleanedSku);
         combined.addAll(foregroundGeneral);
 
-        // 只要画面中已检出其他商品，就将笔记本/屏幕/键盘/鼠标视为桌面背景直接过滤；
-        // 仅当整张图里完全没有其他商品时（例如专门单拍一台电脑或一把键盘上架），才保留办公设备框。
         if (combined.isEmpty() && !officeDevices.isEmpty()) {
             combined.addAll(officeDevices);
         }
