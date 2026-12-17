@@ -323,7 +323,42 @@ export function compressDataUrl(input, maxSide = 1280, quality = 0.82) {
   });
 }
 
-export function cropImageByBox(imageDataUrl, box, padRatio = 0.14, canvasSize = 600) {
+function computeAdaptiveFilter(img, x1, y1, cw, ch) {
+  try {
+    const sample = document.createElement('canvas');
+    sample.width = 48;
+    sample.height = 48;
+    const sctx = sample.getContext('2d', { willReadFrequently: true });
+    sctx.drawImage(img, x1, y1, cw, ch, 0, 0, 48, 48);
+    const data = sctx.getImageData(0, 0, 48, 48).data;
+    let sumLuma = 0;
+    const count = data.length / 4;
+    for (let i = 0; i < data.length; i += 4) {
+      sumLuma += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+    }
+    const avgLuma = sumLuma / Math.max(1, count);
+    if (avgLuma < 148) {
+      const bright = Math.min(1.22, Math.max(1.04, 152 / Math.max(60, avgLuma)));
+      return `brightness(${bright.toFixed(2)}) contrast(1.06) saturate(1.08)`;
+    }
+    return 'contrast(1.04) saturate(1.05)';
+  } catch {
+    return 'none';
+  }
+}
+
+function drawRoundedRectPath(ctx, x, y, w, h, r) {
+  const radius = Math.max(0, Math.min(r, Math.floor(Math.min(w, h) / 2)));
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.arcTo(x + w, y, x + w, y + h, radius);
+  ctx.arcTo(x + w, y + h, x, y + h, radius);
+  ctx.arcTo(x, y + h, x, y, radius);
+  ctx.arcTo(x, y, x + w, y, radius);
+  ctx.closePath();
+}
+
+export function cropImageByBox(imageDataUrl, box, padRatio = 0.14, canvasSize = 600, enhance = true) {
   return new Promise((resolve) => {
     if (!imageDataUrl || !box) return resolve('');
     const img = new Image();
@@ -342,7 +377,7 @@ export function cropImageByBox(imageDataUrl, box, padRatio = 0.14, canvasSize = 
         const cw = Math.max(16, x2 - x1);
         const ch = Math.max(16, y2 - y1);
 
-        // 输出规范 1:1 居中完整商品封面图（浅白留白底 + 完整等比居中，避免竖瓶/扁盒在列表卡片里被裁切残缺）
+        // 输出规范 1:1 纯白留白居中商品封面图 + 暗光自适应提亮增彩 + 柔和圆角
         const size = Math.max(320, Math.min(800, Number(canvasSize) || 600));
         const margin = Math.round(size * 0.04);
         const inner = size - margin * 2;
@@ -356,12 +391,21 @@ export function cropImageByBox(imageDataUrl, box, padRatio = 0.14, canvasSize = 
         canvas.width = size;
         canvas.height = size;
         const ctx = canvas.getContext('2d');
-        ctx.fillStyle = '#f8fafc';
+        ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, size, size);
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'high';
+
+        ctx.save();
+        drawRoundedRectPath(ctx, dx, dy, dw, dh, Math.min(16, Math.round(Math.min(dw, dh) * 0.04)));
+        ctx.clip();
+        if (enhance && 'filter' in ctx) {
+          ctx.filter = computeAdaptiveFilter(img, x1, y1, cw, ch);
+        }
         ctx.drawImage(img, x1, y1, cw, ch, dx, dy, dw, dh);
-        resolve(canvas.toDataURL('image/jpeg', 0.88));
+        ctx.restore();
+
+        resolve(canvas.toDataURL('image/jpeg', 0.9));
       } catch {
         resolve('');
       }
@@ -369,6 +413,10 @@ export function cropImageByBox(imageDataUrl, box, padRatio = 0.14, canvasSize = 
     img.onerror = () => resolve('');
     img.src = imageDataUrl;
   });
+}
+
+export function formatSquareCover(imageDataUrl, canvasSize = 600, enhance = true) {
+  return cropImageByBox(imageDataUrl, { x: 0, y: 0, w: 1, h: 1 }, 0, canvasSize, enhance);
 }
 
 export function computeBoxIoU(a, b) {

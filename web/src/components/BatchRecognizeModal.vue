@@ -153,12 +153,21 @@
                   <span class="batch-item-no">#{{ item.index }}</span>
                 </label>
 
-                <img
-                  v-if="item.cropBase64"
-                  :src="item.cropBase64"
-                  alt="商品裁图"
-                  class="batch-crop-thumb"
-                />
+                <button
+                  type="button"
+                  class="batch-crop-btn"
+                  title="点击调整裁剪或换图"
+                  @click.stop="openCropEditor(item)"
+                >
+                  <img
+                    v-if="item.cropBase64"
+                    :src="item.cropBase64"
+                    alt="商品裁图"
+                    class="batch-crop-thumb"
+                  />
+                  <span v-else class="batch-crop-empty">无图</span>
+                  <span class="batch-crop-badge">裁剪</span>
+                </button>
 
                 <div class="batch-item-fields">
                   <input
@@ -245,6 +254,61 @@
         </button>
       </div>
 
+      <!-- 手动调整封面裁剪弹窗 -->
+      <div v-if="cropEditor.open" class="crop-editor-mask" @click.self="closeCropEditor">
+        <div class="crop-editor-card">
+          <div class="crop-editor-header">
+            <span class="crop-editor-title">调整封面裁剪 #{{ cropEditor.item?.index }}</span>
+            <button type="button" class="icon-btn" @click="closeCropEditor">
+              <X :size="18" />
+            </button>
+          </div>
+          <div class="crop-editor-tip">在原图上直接手指/鼠标框选商品区域，或点下方微调</div>
+
+          <div class="crop-stage-wrap">
+            <div class="crop-stage-inner">
+              <img :src="photoPreview" alt="原图" class="crop-stage-img" draggable="false" />
+              <div
+                ref="cropStageRef"
+                class="crop-drag-overlay"
+                @pointerdown="onCropPointerDown"
+                @pointermove="onCropPointerMove"
+                @pointerup="onCropPointerUp"
+                @pointercancel="onCropPointerUp"
+              >
+                <div class="crop-drag-box" :style="boxStyle(cropEditor.box)" />
+              </div>
+            </div>
+          </div>
+
+          <div class="crop-editor-preview-row">
+            <div class="crop-preview-box">
+              <img v-if="cropEditor.preview" :src="cropEditor.preview" alt="封面预览" class="crop-live-preview" />
+              <span class="crop-preview-label">1:1 封面预览</span>
+            </div>
+            <div class="crop-editor-actions">
+              <button type="button" class="btn-sm" @click="adjustCropPad(0.06)">扩大一圈</button>
+              <button type="button" class="btn-sm" @click="adjustCropPad(-0.05)">收紧一圈</button>
+              <button type="button" class="btn-sm" @click="resetCropBox">重置原框</button>
+              <button type="button" class="btn-sm" @click="useWholeImageBox">使用整图</button>
+              <button type="button" class="btn-sm btn-primary" @click="triggerSingleCoverPick">单独换图</button>
+            </div>
+          </div>
+
+          <div class="crop-editor-footer">
+            <button type="button" class="btn btn-outline" @click="closeCropEditor">取消</button>
+            <button type="button" class="btn btn-primary" @click="applyCropEditor">应用此封面</button>
+          </div>
+        </div>
+      </div>
+
+      <input
+        ref="singleCoverInput"
+        type="file"
+        accept="image/*"
+        style="display: none"
+        @change="onSingleCoverPicked"
+      />
       <input
         ref="cameraInput"
         type="file"
@@ -277,6 +341,7 @@ import {
   dataUrlToBlob,
   compressDataUrl,
   cropImageByBox,
+  formatSquareCover,
   computeBoxIoU,
   renderAnnotatedImage,
 } from '../utils/localVision.js';
@@ -288,6 +353,17 @@ const emit = defineEmits(['close']);
 
 const cameraInput = ref(null);
 const galleryInput = ref(null);
+const singleCoverInput = ref(null);
+const cropStageRef = ref(null);
+
+const cropEditor = ref({
+  open: false,
+  item: null,
+  box: { x: 0.1, y: 0.1, w: 0.8, h: 0.8 },
+  preview: '',
+  customCover: false,
+});
+let cropDragState = null;
 
 const photoPreview = ref('');
 const recognizing = ref(false);
@@ -359,6 +435,14 @@ function resetState() {
   items.value = [];
   errorMsg.value = '';
   isOldApkError.value = false;
+  cropEditor.value = {
+    open: false,
+    item: null,
+    box: { x: 0.1, y: 0.1, w: 0.8, h: 0.8 },
+    preview: '',
+    customCover: false,
+  };
+  cropDragState = null;
 }
 
 function closeModal() {
@@ -443,8 +527,19 @@ async function processImageBlob(fileOrBlob) {
     photoPreview.value = res.imageDataUrl || photoPreview.value;
     fallbackWholeImage.value = res.fallbackWholeImage;
     detectorMode.value = res.detectorMode || '';
-    items.value = res.items;
-    activeIndex.value = res.items[0]?.index || 0;
+    const enhancedItems = await Promise.all(
+      (res.items || []).map(async (it) => {
+        const origBox = it.box ? { ...it.box } : null;
+        let cover = it.cropBase64 || '';
+        if (photoPreview.value && origBox) {
+          const fresh = await cropImageByBox(photoPreview.value, origBox, 0.14, 600, true);
+          if (fresh) cover = fresh;
+        }
+        return { ...it, originalBox: origBox, cropBase64: cover };
+      })
+    );
+    items.value = enhancedItems;
+    activeIndex.value = enhancedItems[0]?.index || 0;
     const namedCount = res.items.filter((i) => i.name).length;
     if (res.items.length > 0 && namedCount > 0) {
       showToast(`已识别出 ${res.items.length} 件商品（${namedCount} 件已提取品名）`, 'success');
@@ -514,7 +609,7 @@ async function runAiWholeImageAnalysis() {
         }
       }
       const finalBox = it.box;
-      const cropBase64 = await cropImageByBox(photoPreview.value, finalBox, 0.14, 600);
+      const cropBase64 = await cropImageByBox(photoPreview.value, finalBox, 0.14, 600, true);
       const barcode = bestLocal?.barcode || '';
 
       const normName = name.toLowerCase().replace(/\s+/g, '');
@@ -536,6 +631,7 @@ async function runAiWholeImageAnalysis() {
         index: i + 1,
         confidence: Number(it.confidence) || 0.92,
         box: finalBox,
+        originalBox: finalBox ? { ...finalBox } : null,
         cropBase64,
         name,
         candidates: [name],
@@ -586,6 +682,150 @@ function toggleSelectAll() {
   for (const it of items.value) {
     it.selected = target;
   }
+}
+
+function clampBox(b) {
+  const x = Math.max(0, Math.min(0.95, Number(b?.x) || 0));
+  const y = Math.max(0, Math.min(0.95, Number(b?.y) || 0));
+  const w = Math.max(0.05, Math.min(1 - x, Number(b?.w) || 0.2));
+  const h = Math.max(0.05, Math.min(1 - y, Number(b?.h) || 0.2));
+  return { x, y, w, h };
+}
+
+async function refreshCropPreview(padRatio = 0.04) {
+  if (!photoPreview.value || !cropEditor.value.open) return;
+  const preview = await cropImageByBox(photoPreview.value, cropEditor.value.box, padRatio, 600, true);
+  if (preview) {
+    cropEditor.value.preview = preview;
+    cropEditor.value.customCover = false;
+  }
+}
+
+async function openCropEditor(item) {
+  if (!item) return;
+  const startBox = clampBox(item.box || item.originalBox || { x: 0.08, y: 0.08, w: 0.84, h: 0.84 });
+  cropEditor.value = {
+    open: true,
+    item,
+    box: startBox,
+    preview: item.cropBase64 || '',
+    customCover: false,
+  };
+  if (photoPreview.value) {
+    await refreshCropPreview(0.08);
+  }
+}
+
+function closeCropEditor() {
+  cropEditor.value.open = false;
+  cropEditor.value.item = null;
+  cropDragState = null;
+}
+
+function getRelPoint(e) {
+  const el = cropStageRef.value;
+  if (!el) return null;
+  const rect = el.getBoundingClientRect();
+  if (!rect.width || !rect.height) return null;
+  return {
+    x: Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
+    y: Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)),
+  };
+}
+
+function onCropPointerDown(e) {
+  const pt = getRelPoint(e);
+  if (!pt) return;
+  try {
+    e.currentTarget?.setPointerCapture?.(e.pointerId);
+  } catch {}
+  cropDragState = { startX: pt.x, startY: pt.y, pointerId: e.pointerId };
+}
+
+function onCropPointerMove(e) {
+  if (!cropDragState) return;
+  const pt = getRelPoint(e);
+  if (!pt) return;
+  const x1 = Math.min(cropDragState.startX, pt.x);
+  const y1 = Math.min(cropDragState.startY, pt.y);
+  const x2 = Math.max(cropDragState.startX, pt.x);
+  const y2 = Math.max(cropDragState.startY, pt.y);
+  if (x2 - x1 < 0.03 || y2 - y1 < 0.03) return;
+  cropEditor.value.box = clampBox({ x: x1, y: y1, w: x2 - x1, h: y2 - y1 });
+}
+
+async function onCropPointerUp() {
+  if (!cropDragState) return;
+  cropDragState = null;
+  await refreshCropPreview(0.02);
+}
+
+async function adjustCropPad(delta) {
+  const b = cropEditor.value.box;
+  const dw = Math.max(0.03, b.w * Math.abs(delta));
+  const dh = Math.max(0.03, b.h * Math.abs(delta));
+  const sign = delta >= 0 ? 1 : -1;
+  const nextX = b.x - sign * dw;
+  const nextY = b.y - sign * dh;
+  const nextW = b.w + sign * dw * 2;
+  const nextH = b.h + sign * dh * 2;
+  cropEditor.value.box = clampBox({
+    x: Math.max(0, nextX),
+    y: Math.max(0, nextY),
+    w: Math.max(0.06, nextW),
+    h: Math.max(0.06, nextH),
+  });
+  await refreshCropPreview(0.02);
+}
+
+async function resetCropBox() {
+  const orig = cropEditor.value.item?.originalBox || cropEditor.value.item?.box || { x: 0.1, y: 0.1, w: 0.8, h: 0.8 };
+  cropEditor.value.box = clampBox(orig);
+  await refreshCropPreview(0.14);
+}
+
+async function useWholeImageBox() {
+  cropEditor.value.box = { x: 0, y: 0, w: 1, h: 1 };
+  await refreshCropPreview(0);
+}
+
+function triggerSingleCoverPick() {
+  singleCoverInput.value?.click();
+}
+
+async function onSingleCoverPicked(e) {
+  const file = e.target.files?.[0];
+  e.target.value = '';
+  if (!file) return;
+  try {
+    const reader = new FileReader();
+    const dataUrl = await new Promise((resolve, reject) => {
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('读取图片失败'));
+      reader.readAsDataURL(file);
+    });
+    const formatted = await formatSquareCover(dataUrl, 600, true);
+    if (formatted) {
+      cropEditor.value.preview = formatted;
+      cropEditor.value.customCover = true;
+      showToast('已生成 1:1 封面预览，点击「应用此封面」生效', 'success');
+    }
+  } catch (err) {
+    showToast(err?.message || '换图失败', 'error');
+  }
+}
+
+function applyCropEditor() {
+  const target = cropEditor.value.item;
+  if (!target) return closeCropEditor();
+  if (!cropEditor.value.customCover) {
+    target.box = { ...cropEditor.value.box };
+  }
+  if (cropEditor.value.preview) {
+    target.cropBase64 = cropEditor.value.preview;
+  }
+  showToast(`已更新 #${target.index} 商品封面`, 'success');
+  closeCropEditor();
 }
 
 async function createAndUseCategory(item) {
