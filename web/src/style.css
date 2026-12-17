@@ -2199,3 +2199,19 @@ mark {
   font-weight: 700;
   color: #b45309;
 }
+
+.batch-category-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  background: #ffffff;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+}
+
+.batch-new-cat-input {
+  flex: 1;
+  min-width: 140px;
+}

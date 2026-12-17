@@ -89,6 +89,33 @@
             </div>
           </div>
 
+          <!-- 批量新建/指定新品类快捷栏 -->
+          <div v-if="items.length > 0" class="batch-category-bar">
+            <input
+              v-model="newBatchCategory"
+              type="text"
+              class="input batch-mini-input batch-new-cat-input"
+              placeholder="输入新品类名（如：数码配件）批量归类"
+              @keyup.enter="applyNewCategoryToSelected"
+            />
+            <button
+              type="button"
+              class="btn-sm btn-primary"
+              :disabled="!newBatchCategory.trim() || selectedCount === 0"
+              @click="applyNewCategoryToSelected"
+            >
+              ＋新建并应用({{ selectedCount }})
+            </button>
+            <button
+              v-if="pendingSuggestedCategories.length > 0"
+              type="button"
+              class="btn-sm"
+              @click="applyAllSuggestedCategories"
+            >
+              一键建推荐类({{ pendingSuggestedCategories.length }})
+            </button>
+          </div>
+
           <!-- 待上架商品卡片列表 -->
           <div class="batch-items-list">
             <div
@@ -245,6 +272,7 @@ const activeIndex = ref(0);
 const items = ref([]);
 const errorMsg = ref('');
 const isOldApkError = ref(false);
+const newBatchCategory = ref('');
 
 const apkDownloadUrl = computed(() => {
   const base = (store.apiBase || 'https://dongxiu.fun').replace(/\/+$/, '');
@@ -255,10 +283,20 @@ const selectedCount = computed(() => items.value.filter((i) => i.selected).lengt
 const allSelected = computed(() => items.value.length > 0 && selectedCount.value === items.value.length);
 const detectorModeLabel = computed(() => {
   if (fallbackWholeImage.value || detectorMode.value === 'whole-image') return '整图兜底';
+  if (detectorMode.value === 'multi-fusion') return '多模型融合检测';
   if (detectorMode.value === 'yolo11n-general') return '通用多物体检测';
   if (detectorMode.value === 'sku110k-low') return '货架低阈值补检';
   if (detectorMode.value === 'mlkit-object') return '无类别多物体检测';
   return '';
+});
+const pendingSuggestedCategories = computed(() => {
+  const set = new Set();
+  for (const it of items.value) {
+    if (it.selected && !it.category && it.suggestedCategory && !store.categories.includes(it.suggestedCategory)) {
+      set.add(it.suggestedCategory);
+    }
+  }
+  return Array.from(set);
 });
 
 watch(
@@ -416,6 +454,42 @@ async function createAndUseCategory(item) {
   }
   item.category = cat;
   showToast(`已新建并选中分类「${cat}」`, 'success');
+}
+
+async function applyNewCategoryToSelected() {
+  const cat = String(newBatchCategory.value || '').trim();
+  if (!cat) return;
+  const chosen = items.value.filter((i) => i.selected);
+  if (chosen.length === 0) {
+    showToast('请先勾选至少 1 件商品', 'info');
+    return;
+  }
+  if (!store.categories.includes(cat)) {
+    await saveCategoriesList([...store.categories, cat]);
+  }
+  for (const it of chosen) {
+    it.category = cat;
+  }
+  newBatchCategory.value = '';
+  showToast(`已将 ${chosen.length} 件商品归入「${cat}」`, 'success');
+}
+
+async function applyAllSuggestedCategories() {
+  const toCreate = pendingSuggestedCategories.value;
+  if (toCreate.length === 0) return;
+  const merged = [...store.categories];
+  for (const c of toCreate) {
+    if (!merged.includes(c)) merged.push(c);
+  }
+  await saveCategoriesList(merged);
+  let count = 0;
+  for (const it of items.value) {
+    if (it.selected && !it.category && it.suggestedCategory && merged.includes(it.suggestedCategory)) {
+      it.category = it.suggestedCategory;
+      count += 1;
+    }
+  }
+  showToast(`已新建 ${toCreate.length} 个分类并应用到 ${count} 件商品`, 'success');
 }
 
 async function saveSelectedItems() {

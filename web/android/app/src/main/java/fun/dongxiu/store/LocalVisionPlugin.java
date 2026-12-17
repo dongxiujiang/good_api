@@ -214,36 +214,36 @@ public class LocalVisionPlugin extends Plugin {
                         onnxEngine.detectProducts(bitmap, confThresh, 0.45f, maxItems);
                 String detectorMode = "sku110k";
 
-                // 阶段 2：货架模型检出 <= 1 件时，切换通用多目标 YOLO11n + 低阈值货架重试（适配散放桌面/地面物品）
-                if (boxes.size() <= 1) {
+                // 阶段 2+3 融合：货架模型检出 < 3 件时（如散放桌面/新品类混合场景），
+                // 同时融合 COCO 通用多目标 + SKU-110K 低阈值 + ML Kit 无类别多物体检测并去重，避免漏框
+                if (boxes.size() < 3) {
+                    List<OnnxVisionEngine.ProductBox> fused = new ArrayList<>(boxes);
+                    boolean addedGeneral = false;
+                    boolean addedLowSku = false;
+                    boolean addedMlKit = false;
+
                     try {
                         List<OnnxVisionEngine.ProductBox> generalBoxes =
                                 onnxEngine.detectGeneralObjects(bitmap, 0.20f, 0.45f, maxItems);
                         if (!generalBoxes.isEmpty()) {
-                            boxes = onnxEngine.mergeAndSortBoxes(boxes, generalBoxes, 0.45f, maxItems, imgW, imgH);
-                            detectorMode = "yolo11n-general";
+                            fused.addAll(generalBoxes);
+                            addedGeneral = true;
                         }
                     } catch (Exception ignored) {}
 
-                    if (boxes.size() <= 1) {
-                        try {
-                            List<OnnxVisionEngine.ProductBox> lowSkuBoxes =
-                                    onnxEngine.detectProducts(bitmap, 0.14f, 0.45f, maxItems);
-                            if (lowSkuBoxes.size() > boxes.size()) {
-                                boxes = onnxEngine.mergeAndSortBoxes(boxes, lowSkuBoxes, 0.45f, maxItems, imgW, imgH);
-                                detectorMode = "sku110k-low";
-                            }
-                        } catch (Exception ignored) {}
-                    }
-                }
+                    try {
+                        List<OnnxVisionEngine.ProductBox> lowSkuBoxes =
+                                onnxEngine.detectProducts(bitmap, 0.14f, 0.45f, maxItems);
+                        if (!lowSkuBoxes.isEmpty()) {
+                            fused.addAll(lowSkuBoxes);
+                            addedLowSku = true;
+                        }
+                    } catch (Exception ignored) {}
 
-                // 阶段 3：若仍 <= 1 件，调用 ML Kit 无类别限制多物体检测（兜底非 COCO 包装盒/日用品/零食袋）
-                if (boxes.size() <= 1) {
                     try {
                         InputImage wholeInput = InputImage.fromBitmap(bitmap, 0);
                         List<DetectedObject> detected = Tasks.await(objectDetector.process(wholeInput));
                         if (detected != null && !detected.isEmpty()) {
-                            List<OnnxVisionEngine.ProductBox> mlBoxes = new ArrayList<>();
                             float minSide = Math.max(24f, Math.min(imgW, imgH) * 0.03f);
                             for (DetectedObject obj : detected) {
                                 Rect r = obj.getBoundingBox();
@@ -252,15 +252,26 @@ public class LocalVisionPlugin extends Plugin {
                                 int x2 = Math.min(imgW, r.right);
                                 int y2 = Math.min(imgH, r.bottom);
                                 if ((x2 - x1) >= minSide && (y2 - y1) >= minSide) {
-                                    mlBoxes.add(new OnnxVisionEngine.ProductBox(x1, y1, x2, y2, 0.50f));
+                                    fused.add(new OnnxVisionEngine.ProductBox(x1, y1, x2, y2, 0.42f));
+                                    addedMlKit = true;
                                 }
-                            }
-                            if (!mlBoxes.isEmpty()) {
-                                boxes = onnxEngine.mergeAndSortBoxes(boxes, mlBoxes, 0.45f, maxItems, imgW, imgH);
-                                detectorMode = "mlkit-object";
                             }
                         }
                     } catch (Exception ignored) {}
+
+                    if (!fused.isEmpty()) {
+                        boxes = onnxEngine.mergeAndSortBoxes(fused, null, 0.45f, maxItems, imgW, imgH);
+                        int sources = (addedGeneral ? 1 : 0) + (addedLowSku ? 1 : 0) + (addedMlKit ? 1 : 0);
+                        if (sources >= 2) {
+                            detectorMode = "multi-fusion";
+                        } else if (addedGeneral) {
+                            detectorMode = "yolo11n-general";
+                        } else if (addedMlKit) {
+                            detectorMode = "mlkit-object";
+                        } else if (addedLowSku) {
+                            detectorMode = "sku110k-low";
+                        }
+                    }
                 }
 
                 boolean fallbackWholeImage = false;
