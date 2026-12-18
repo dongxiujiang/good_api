@@ -92,6 +92,22 @@
           </div>
         </header>
 
+        <!-- 调试模式录制浮条 -->
+        <div v-if="debugState.active" class="debug-recording-bar">
+          <span>
+            🔴 调试录制中 · 已记录 <strong>{{ debugState.eventCount }}</strong> 条
+            <template v-if="debugState.errorCount > 0">（异常 {{ debugState.errorCount }}）</template>
+          </span>
+          <button
+            type="button"
+            class="debug-stop-btn"
+            :disabled="debugState.uploading"
+            @click="onQuickStopDebug()"
+          >
+            {{ debugState.uploading ? '上传中...' : '结束并上传' }}
+          </button>
+        </div>
+
         <!-- 离线模式轻提示条 -->
         <div v-if="store.user && !store.serverOnline" class="offline-banner">
           <span>当前离线，正在展示本地缓存商品（联网后自动同步）</span>
@@ -162,12 +178,13 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue';
+import { ref, computed, watch, onMounted } from 'vue';
 import { Capacitor } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
 import { Package, PlusCircle, ShoppingCart, Settings, Store, User, ChevronDown, Share2 } from 'lucide-vue-next';
 import { store, initStore, openAddPage, getCurrentStore, switchStore, refreshServerState, showToast } from './utils/store.js';
 import { initOta } from './utils/ota.js';
+import { debugState, initDebugRecorder, recordDebugEvent, stopAndUploadDebugSession } from './utils/debugRecorder.js';
 import PublicShopView from './views/PublicShopView.vue';
 import LandingView from './views/LandingView.vue';
 import GoodsView from './views/GoodsView.vue';
@@ -278,7 +295,29 @@ async function onStoreSheetSelect(item) {
   }
 }
 
+async function onQuickStopDebug() {
+  const res = await stopAndUploadDebugSession({
+    apiBase: store.apiBase,
+    token: store.token,
+    storeId: store.currentStoreId,
+    finalMeta: { activeTab: store.activeTab, goodsCount: store.goodsList.length },
+  });
+  if (res.ok) {
+    showToast(`调试记录已上传服务器（${res.data?.eventCount || 0} 条，已覆盖旧记录）`, 'success', 3400);
+  } else {
+    showToast(`调试上传失败：${res.error || '请稍后在设置页重试'}`, 'error', 4000);
+  }
+}
+
+watch(
+  () => store.activeTab,
+  (next, prev) => {
+    recordDebugEvent('nav.tab', `切换页面: ${prev || ''} -> ${next}`);
+  }
+);
+
 onMounted(() => {
+  initDebugRecorder();
   if (!publicShareCode.value) {
     initStore();
     initOta();

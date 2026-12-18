@@ -44,6 +44,8 @@ const LEGACY_META_FILE = path.join(DATA_DIR, 'meta.json');
 const LEGACY_SALES_FILE = path.join(DATA_DIR, 'sales.json');
 const MERCHANTS_DIR = path.join(DATA_DIR, 'merchants');
 const DOWNLOADS_DIR = path.join(DATA_DIR, 'downloads');
+const DEBUG_DIR = path.join(DATA_DIR, 'debug');
+const DEBUG_LATEST_FILE = path.join(DEBUG_DIR, 'latest_session.json');
 const BUNDLED_DIR = path.join(__dirname, 'bundled');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
@@ -51,7 +53,7 @@ const USERS_FILE = path.join(DATA_DIR, 'users.json');
 const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json');
 
 // 确保基础目录存在（绝不删除或改动原有 LEGACY_BACKUPS_DIR）
-[DATA_DIR, LEGACY_BACKUPS_DIR, MERCHANTS_DIR, DOWNLOADS_DIR].forEach((dir) => {
+[DATA_DIR, LEGACY_BACKUPS_DIR, MERCHANTS_DIR, DOWNLOADS_DIR, DEBUG_DIR].forEach((dir) => {
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 });
 
@@ -1497,6 +1499,110 @@ app.post('/api/vision/analyze-batch', requireAuth, async (req, res) => {
     return res.status(502).json({ code: 1, message: `在线 AI 识别暂不可用（${lastErr || '服务繁忙'}），已保留本地离线结果` });
   } catch (error) {
     return res.status(500).json({ code: 1, message: '在线 AI 识别异常' });
+  }
+});
+
+// ---------------- 单条调试会话上传/读取/清除（仅保留最新一条，每次覆盖清除上一次） ----------------
+const DEBUG_SENSITIVE_KEY_RE = /password|passwd|secret|token|authorization|apikey|api_key|cookie|credential/i;
+const DEBUG_MAX_BYTES = 3 * 1024 * 1024; // 3MB 上限
+
+function sanitizeDebugPayload(val, depth = 0) {
+  if (val === null || val === undefined) return val;
+  if (depth > 8) return '[MaxDepth]';
+  if (typeof val === 'string') {
+    if (val.startsWith('data:image/')) {
+      return `[IMAGE_BASE64_OMITTED:${val.length}]`;
+    }
+    return val.length > 4000 ? `${val.slice(0, 4000)}...(len=${val.length})` : val;
+  }
+  if (typeof val === 'number' || typeof val === 'boolean') return val;
+  if (Array.isArray(val)) {
+    return val.slice(0, 2000).map((item) => sanitizeDebugPayload(item, depth + 1));
+  }
+  if (typeof val === 'object') {
+    const out = {};
+    for (const k of Object.keys(val).slice(0, 100)) {
+      out[k] = DEBUG_SENSITIVE_KEY_RE.test(k) ? '[REDACTED]' : sanitizeDebugPayload(val[k], depth + 1);
+    }
+    return out;
+  }
+  return String(val);
+}
+
+app.post('/api/debug/session', requireAuth, (req, res) => {
+  try {
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return res.status(400).json({ code: 1, message: '调试数据格式无效' });
+    }
+    const rawStr = JSON.stringify(body);
+    if (Buffer.byteLength(rawStr, 'utf-8') > DEBUG_MAX_BYTES) {
+      return res.status(413).json({ code: 1, message: '调试数据体积超过 3MB 上限' });
+    }
+
+    const sanitized = sanitizeDebugPayload(body, 0);
+    const receivedAt = new Date().toISOString();
+    const record = {
+      ...sanitized,
+      receivedAt,
+      uploadedBy: req.user?.username || '',
+      merchantId: req.user?.id || '',
+      storeId: req.storeCtx?.storeId || '',
+    };
+
+    if (!fs.existsSync(DEBUG_DIR)) fs.mkdirSync(DEBUG_DIR, { recursive: true });
+    const tmpName = `latest_session.${process.pid}.${Date.now()}.tmp`;
+    const tmpPath = path.join(DEBUG_DIR, tmpName);
+    const serialized = JSON.stringify(record, null, 2);
+    fs.writeFileSync(tmpPath, serialized, 'utf-8');
+
+    // 清除历史旧文件，确保目录内永远仅保留最新 1 条调试数据
+    for (const f of fs.readdirSync(DEBUG_DIR)) {
+      if (f !== tmpName) {
+        try { fs.unlinkSync(path.join(DEBUG_DIR, f)); } catch {}
+      }
+    }
+    fs.renameSync(tmpPath, DEBUG_LATEST_FILE);
+
+    const sizeBytes = Buffer.byteLength(serialized, 'utf-8');
+    const eventCount = Array.isArray(record.events) ? record.events.length : 0;
+    return res.json({
+      code: 0,
+      data: {
+        sessionId: record.sessionId || '',
+        receivedAt,
+        eventCount,
+        sizeBytes,
+      },
+    });
+  } catch (err) {
+    console.error('[debug] save session failed:', err.message);
+    return res.status(500).json({ code: 1, message: '保存调试数据失败' });
+  }
+});
+
+app.get('/api/debug/session', requireAuth, (req, res) => {
+  try {
+    if (!fs.existsSync(DEBUG_LATEST_FILE)) {
+      return res.json({ code: 0, data: null });
+    }
+    const data = JSON.parse(fs.readFileSync(DEBUG_LATEST_FILE, 'utf-8'));
+    return res.json({ code: 0, data });
+  } catch (err) {
+    return res.status(500).json({ code: 1, message: '读取调试数据失败' });
+  }
+});
+
+app.delete('/api/debug/session', requireAuth, (req, res) => {
+  try {
+    if (fs.existsSync(DEBUG_DIR)) {
+      for (const f of fs.readdirSync(DEBUG_DIR)) {
+        try { fs.unlinkSync(path.join(DEBUG_DIR, f)); } catch {}
+      }
+    }
+    return res.json({ code: 0, message: '已清除调试数据' });
+  } catch (err) {
+    return res.status(500).json({ code: 1, message: '清除调试数据失败' });
   }
 });
 

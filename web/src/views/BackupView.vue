@@ -123,6 +123,53 @@
       </div>
     </div>
 
+    <!-- 调试模式（一开一关为一条完整记录，覆盖清除上一次） -->
+    <div class="card section-card">
+      <div class="row-between">
+        <h3>🐞 调试模式（问题排查录制）</h3>
+        <span :class="['status-pill', debugState.active ? 'offline' : 'online']" :style="debugState.active ? 'background:#fee2e2;color:#b91c1c' : ''">
+          {{ debugState.active ? `● 录制中（${debugState.eventCount} 条）` : '未开启' }}
+        </span>
+      </div>
+      <p class="muted-sm" style="margin: 6px 0 12px">
+        开启后记录所有操作、识图耗时、离线大模型输出与异常日志（自动脱敏且不传原图）；关闭时自动上传服务器并<strong>覆盖清除上一次</strong>调试数据，仅保留最新 1 条。
+      </p>
+      <div class="row-gap wrap">
+        <button
+          v-if="!debugState.active"
+          type="button"
+          class="btn btn-primary"
+          :disabled="debugState.uploading"
+          @click="onToggleDebugMode()"
+        >
+          🔴 开启调试录制
+        </button>
+        <button
+          v-else
+          type="button"
+          class="btn btn-danger-outline"
+          :disabled="debugState.uploading"
+          @click="onToggleDebugMode()"
+        >
+          {{ debugState.uploading ? '正在上传...' : '⏹ 关闭并上传本次调试数据' }}
+        </button>
+      </div>
+      <div v-if="debugState.pendingSession && !debugState.active" class="vlm-storage-bar" style="margin-top: 10px">
+        <span class="vlm-storage-warn">
+          本地有 1 条未上传的调试记录（{{ debugState.pendingEventCount }} 条事件{{ debugState.lastError ? `，原因：${debugState.lastError}` : '' }}）
+        </span>
+        <button type="button" class="btn-sm btn-primary" :disabled="debugState.uploading" @click="onRetryDebugUpload()">
+          重试上传
+        </button>
+        <button type="button" class="btn-sm" :disabled="debugState.uploading" @click="onDiscardPendingDebug()">
+          丢弃
+        </button>
+      </div>
+      <div v-if="debugState.lastUploadedAt" class="muted-sm" style="margin-top: 8px">
+        最近一次已上传：{{ formatDebugTime(debugState.lastUploadedAt) }} · {{ debugState.lastUploadCount }} 条事件 · {{ (debugState.lastUploadSize / 1024).toFixed(1) }} KB
+      </div>
+    </div>
+
     <!-- 服务器连接与双模设置 -->
     <div class="card section-card">
       <div class="row-between">
@@ -255,6 +302,13 @@ import {
 } from '../utils/store.js';
 import { kvSet } from '../utils/db.js';
 import { checkOtaUpdate } from '../utils/ota.js';
+import {
+  debugState,
+  startDebugSession,
+  stopAndUploadDebugSession,
+  retryUploadPendingDebugSession,
+  discardPendingDebugSession,
+} from '../utils/debugRecorder.js';
 import {
   getVisionPrefs,
   saveVisionPrefs,
@@ -413,6 +467,63 @@ async function onDeleteVlmModel(modelId) {
 
 function onCheckUpdate() {
   checkOtaUpdate({ manual: true });
+}
+
+function formatDebugTime(iso) {
+  try {
+    return new Date(iso).toLocaleString();
+  } catch {
+    return iso || '';
+  }
+}
+
+async function onToggleDebugMode() {
+  if (!debugState.active) {
+    startDebugSession({
+      activeTab: store.activeTab,
+      storeId: store.currentStoreId,
+      goodsCount: store.goodsList.length,
+      visionPrefs: visionPrefs.value,
+      vlmStatus: vlmStatus.value,
+    });
+    showToast('调试模式已开启，现在去操作复现问题，完成后点「结束并上传」', 'info', 3400);
+    return;
+  }
+  const res = await stopAndUploadDebugSession({
+    apiBase: store.apiBase,
+    token: store.token,
+    storeId: store.currentStoreId,
+    finalMeta: {
+      activeTab: store.activeTab,
+      storeId: store.currentStoreId,
+      goodsCount: store.goodsList.length,
+      visionPrefs: visionPrefs.value,
+      vlmStatus: vlmStatus.value,
+    },
+  });
+  if (res.ok) {
+    showToast(`调试记录已上传服务器（${res.data?.eventCount || 0} 条，已覆盖旧记录）`, 'success', 3400);
+  } else {
+    showToast(`上传失败：${res.error || '请检查网络后重试'}`, 'error', 4000);
+  }
+}
+
+async function onRetryDebugUpload() {
+  const res = await retryUploadPendingDebugSession({
+    apiBase: store.apiBase,
+    token: store.token,
+    storeId: store.currentStoreId,
+  });
+  if (res.ok) {
+    showToast(`调试记录补传成功（${res.data?.eventCount || 0} 条）`, 'success', 3200);
+  } else {
+    showToast(`补传失败：${res.error || '请稍后再试'}`, 'error', 3600);
+  }
+}
+
+function onDiscardPendingDebug() {
+  discardPendingDebugSession();
+  showToast('已丢弃本地未上传的调试记录', 'info');
 }
 
 onMounted(() => {

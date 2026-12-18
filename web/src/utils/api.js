@@ -207,6 +207,23 @@ export const api = {
       body: JSON.stringify({ imageBase64, existingCategories }),
     });
   },
+  uploadDebugSession(base, ctx, payload) {
+    return requestJson(base, '/api/debug/session', {
+      ...ctx,
+      method: 'POST',
+      timeoutMs: 25000,
+      body: JSON.stringify(payload),
+    });
+  },
+  getDebugSession(base, ctx) {
+    return requestJson(base, '/api/debug/session', ctx);
+  },
+  deleteDebugSession(base, ctx) {
+    return requestJson(base, '/api/debug/session', {
+      ...ctx,
+      method: 'DELETE',
+    });
+  },
   imageUrl(base, { backupName, filename, storeId, token }) {
     if (!backupName || !filename) return '';
     const params = new URLSearchParams();

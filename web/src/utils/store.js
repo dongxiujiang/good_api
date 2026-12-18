@@ -1,4 +1,5 @@
 import { reactive } from 'vue';
+import { recordDebugEvent } from './debugRecorder.js';
 import { Capacitor } from '@capacitor/core';
 import { api, getDefaultApiBase } from './api.js';
 import { kvGet, kvSet, saveLocalImage, getLocalImage, deleteLocalImage, renameLocalImage } from './db.js';
@@ -54,6 +55,7 @@ export const store = reactive({
 
 let toastTimer = null;
 export function showToast(message, type = 'info', duration = 2600) {
+  recordDebugEvent('ui.toast', String(message || ''), { type }, type === 'error' ? 'error' : 'info');
   store.toast.message = message;
   store.toast.type = type;
   store.toast.visible = true;

@@ -1,5 +1,6 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
 import { searchSimilarProduct } from './visualIndex.js';
+import { recordDebugEvent } from './debugRecorder.js';
 
 const LocalVision = registerPlugin('LocalVision');
 
@@ -716,11 +717,27 @@ export async function recognizeAllGoodsLocally(
   if (!Capacitor.isNativePlatform()) {
     throw new Error('端侧多商品识图仅在安卓客户端可用');
   }
+  const t0 = Date.now();
   const base64 = await blobOrUrlToBase64(blobOrUrl, 2400);
   const raw = await LocalVision.detectAndRecognizeAll({
     base64,
     maxItems,
     confThreshold,
+  });
+  recordDebugEvent('vision.detect', `本地检测完成：${Array.isArray(raw?.items) ? raw.items.length : 0} 件`, {
+    durationMs: Date.now() - t0,
+    imageWidth: raw?.imageWidth,
+    imageHeight: raw?.imageHeight,
+    detectorMode: raw?.detectorMode,
+    engine: raw?.engine,
+    fallbackWholeImage: raw?.fallbackWholeImage,
+    items: (Array.isArray(raw?.items) ? raw.items : []).slice(0, 12).map((x, i) => ({
+      i: i + 1,
+      conf: x?.confidence,
+      box: x?.box,
+      ocr: String(x?.fullText || '').slice(0, 60),
+      embDim: Array.isArray(x?.embedding) ? x.embedding.length : 0,
+    })),
   });
 
   const rawItems = Array.isArray(raw?.items) ? raw.items : [];
@@ -1063,14 +1080,36 @@ ${catHint}
 只输出一行严格 JSON，不要解释：
 {"ok":true,"name":"商品名","cat":"分类","spec":"规格"}`;
 
-  const rawRes = await LocalVision.analyzeImageWithVlm({
-    imageBase64: cropBase64,
-    modelId,
-    prompt,
-    maxTokens: 160,
-  });
+  const t0 = Date.now();
+  let rawRes;
+  try {
+    rawRes = await LocalVision.analyzeImageWithVlm({
+      imageBase64: cropBase64,
+      modelId,
+      prompt,
+      maxTokens: 160,
+    });
+  } catch (err) {
+    recordDebugEvent('vision.vlm.error', `离线 VLM 单品失败 (${modelId})`, {
+      modelId,
+      ocr: cleanOcr,
+      durationMs: Date.now() - t0,
+      error: err?.message || String(err),
+    }, 'error');
+    throw err;
+  }
   const rawText = String(rawRes?.rawText || '');
   const parsed = parseVlmJsonWithRescue(rawText);
+  recordDebugEvent('vision.vlm.item', `离线 VLM 单品完成 (${modelId})`, {
+    modelId,
+    ocr: cleanOcr,
+    elapsedMs: Number(rawRes?.elapsedMs || (Date.now() - t0)),
+    parsedOk: Boolean(parsed && typeof parsed === 'object'),
+    itemOk: parsed ? parsed.ok !== false : null,
+    name: parsed?.name || '',
+    cat: parsed?.cat || parsed?.category || '',
+    rawPreview: rawText.replace(/\s+/g, ' ').trim().slice(0, 240),
+  }, parsed ? 'info' : 'warn');
   if (!parsed || typeof parsed !== 'object' || (typeof parsed.ok === 'undefined' && !parsed.name)) {
     return {
       applied: false,
