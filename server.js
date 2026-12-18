@@ -1541,6 +1541,16 @@ app.post('/api/debug/session', requireAuth, (req, res) => {
     }
 
     const sanitized = sanitizeDebugPayload(body, 0);
+    // 仅允许顶层 debugThumbnail 保存 1 张轻量调试缩略图（<= 240KB JPEG/WebP），用于问题复现排错，下次上传自动覆盖清除
+    if (
+      typeof body.debugThumbnail === 'string' &&
+      /^data:image\/(?:jpeg|jpg|webp|png);base64,[A-Za-z0-9+/=]+$/.test(body.debugThumbnail) &&
+      body.debugThumbnail.length <= 240 * 1024
+    ) {
+      sanitized.debugThumbnail = body.debugThumbnail;
+    } else if (sanitized && typeof sanitized === 'object') {
+      delete sanitized.debugThumbnail;
+    }
     const receivedAt = new Date().toISOString();
     const record = {
       ...sanitized,

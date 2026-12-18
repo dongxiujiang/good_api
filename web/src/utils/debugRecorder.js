@@ -363,6 +363,7 @@ export function startDebugSession(meta = {}) {
     },
     initialMeta: sanitizeValue(meta, 0),
     finalMeta: null,
+    debugThumbnail: '',
     events: [],
   };
   approxBytes = 0;
@@ -475,6 +476,38 @@ export async function retryUploadPendingDebugSession({ apiBase, token, storeId }
   } catch (err) {
     return { ok: false, error: err?.message || '读取本地待上传记录失败' };
   }
+}
+
+export function attachDebugThumbnail(dataUrl) {
+  if (!debugState.active || !currentSession || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) return;
+  if (typeof Image === 'undefined' || typeof document === 'undefined') return;
+  try {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        if (!currentSession) return;
+        const maxSide = 720;
+        let w = img.naturalWidth || img.width || 1;
+        let h = img.naturalHeight || img.height || 1;
+        if (w > maxSide || h > maxSide) {
+          const r = Math.min(maxSide / w, maxSide / h);
+          w = Math.max(1, Math.round(w * r));
+          h = Math.max(1, Math.round(h * r));
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, w, h);
+        const thumb = canvas.toDataURL('image/jpeg', 0.65);
+        if (thumb.length <= 200 * 1024) {
+          currentSession.debugThumbnail = thumb;
+          schedulePersistActive();
+        }
+      } catch {}
+    };
+    img.src = dataUrl;
+  } catch {}
 }
 
 export function discardPendingDebugSession() {

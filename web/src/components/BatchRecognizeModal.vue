@@ -454,6 +454,7 @@ import {
   formatVlmLabel,
 } from '../utils/localVision.js';
 import { upsertProductVectors } from '../utils/visualIndex.js';
+import { attachDebugThumbnail, recordDebugEvent } from '../utils/debugRecorder.js';
 
 const props = defineProps({
   open: { type: Boolean, default: false },
@@ -869,6 +870,7 @@ async function processImageBlob(fileOrBlob) {
       if (runId !== activeRunId) return;
       clearPreviewObjectUrl();
       photoPreview.value = await compressDataUrl(dataUrl, 1600, 0.86);
+      attachDebugThumbnail(photoPreview.value);
       if (runId !== activeRunId) return;
       if (store.token && navigator.onLine !== false) {
         recognizing.value = false;
@@ -920,6 +922,7 @@ async function processImageBlob(fileOrBlob) {
     if (res.imageDataUrl) {
       clearPreviewObjectUrl();
       photoPreview.value = res.imageDataUrl;
+      attachDebugThumbnail(photoPreview.value);
     }
     fallbackWholeImage.value = res.fallbackWholeImage;
     detectorMode.value = res.detectorMode || '';
@@ -1215,6 +1218,16 @@ async function runAiWholeImageAnalysis(inheritedRunId = null) {
     if (runId !== activeRunId) return;
     const data = resp?.data || {};
     data.model = data.model ? `在线AI · ${data.model}` : '在线AI · Qwen3.8-Flash';
+    recordDebugEvent('vision.online', `在线 AI 识别完成：${(data.items || []).length} 件`, {
+      model: data.model,
+      scene: data.scene || '',
+      items: (data.items || []).slice(0, 20).map((it, idx) => ({
+        i: idx + 1,
+        name: it.name || '',
+        category: it.category || '',
+        box: it.box || null,
+      })),
+    });
     const cnt = await applyVisionItems(data, prevLocalItems);
     if (runId !== activeRunId) return;
     if (cnt > 0) {

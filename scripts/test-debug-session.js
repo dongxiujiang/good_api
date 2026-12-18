@@ -108,12 +108,34 @@ async function main() {
     assert.strictEqual(u3.status, 413, 'Oversized payload (>3MB) should be 413');
     console.log('[PASS] 4. Oversized payload (>3MB) rejected with 413');
 
-    // 5. DELETE 清除后 GET 返回 null
+    // 5. 顶层 debugThumbnail 白名单保留（<=240KB），超大缩略图自动丢弃
+    const validThumb = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/';
+    const uThumbOk = await fetch(`${base}/api/debug/session`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ sessionId: 'dbg_thumb_ok', debugThumbnail: validThumb, events: [] }),
+    });
+    assert.strictEqual(uThumbOk.status, 200);
+    const gThumbOk = await (await fetch(`${base}/api/debug/session`, { headers: hdr })).json();
+    assert.strictEqual(gThumbOk.data.debugThumbnail, validThumb, 'Valid debugThumbnail must be preserved');
+
+    const hugeThumb = 'data:image/jpeg;base64,' + 'A'.repeat(260 * 1024);
+    const uThumbBig = await fetch(`${base}/api/debug/session`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ sessionId: 'dbg_thumb_big', debugThumbnail: hugeThumb, events: [] }),
+    });
+    assert.strictEqual(uThumbBig.status, 200);
+    const gThumbBig = await (await fetch(`${base}/api/debug/session`, { headers: hdr })).json();
+    assert.strictEqual(gThumbBig.data.debugThumbnail, undefined, 'Oversized debugThumbnail (>240KB) must be dropped');
+    console.log('[PASS] 5. debugThumbnail whitelist (<=240KB) & oversized drop verified');
+
+    // 6. DELETE 清除后 GET 返回 null
     const d1 = await fetch(`${base}/api/debug/session`, { method: 'DELETE', headers: hdr });
     assert.strictEqual(d1.status, 200);
     const g3 = await (await fetch(`${base}/api/debug/session`, { headers: hdr })).json();
     assert.strictEqual(g3.data, null);
-    console.log('[PASS] 5. DELETE cleared debug session cleanly');
+    console.log('[PASS] 6. DELETE cleared debug session cleanly');
   } finally {
     if (srv) srv.kill();
     if (hadSess) fs.writeFileSync(sessFile, origSess);

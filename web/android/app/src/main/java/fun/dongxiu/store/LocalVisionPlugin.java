@@ -238,12 +238,12 @@ public class LocalVisionPlugin extends Plugin {
                 int imgW = bitmap.getWidth();
                 int imgH = bitmap.getHeight();
 
-                // 纯 SKU-110K 零售商品主体检测（已移除通用 COCO 与 ML Kit 杂物误框）
+                // SAHI 2x2 重叠切片 + 整图多尺度 SKU-110K 零售商品主体检测（防小件/散放漏检）
                 List<OnnxVisionEngine.ProductBox> boxes =
-                        onnxEngine.detectProducts(bitmap, confThresh, 0.45f, maxItems);
-                String detectorMode = "sku110k";
+                        onnxEngine.detectProductsMultiScale(bitmap, confThresh, 0.45f, maxItems);
+                String detectorMode = "sku110k-sahi";
                 if (boxes.isEmpty()) {
-                    boxes = onnxEngine.detectProducts(bitmap, 0.14f, 0.45f, maxItems);
+                    boxes = onnxEngine.detectProductsMultiScale(bitmap, 0.13f, 0.45f, maxItems);
                 }
 
                 boolean fallbackWholeImage = false;

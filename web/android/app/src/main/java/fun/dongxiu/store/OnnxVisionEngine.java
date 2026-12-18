@@ -300,9 +300,58 @@ public class OnnxVisionEngine {
     }
 
     /**
-     * 使用 SKU-110K YOLO11n 检测图中所有零售商品外框
+     * 使用 SKU-110K YOLO11n 检测图中所有零售商品外框（单尺度）
      */
     public List<ProductBox> detectProducts(Bitmap src, float confThresh, float iouThresh, int maxBoxes) throws Exception {
+        List<ProductBox> candidates = detectProductsRaw(src, confThresh, 0f, 0f);
+        return nmsAndSortBoxes(candidates, iouThresh, maxBoxes, src.getWidth(), src.getHeight(), false);
+    }
+
+    /**
+     * SAHI（Slicing Aided Hyper Inference）2x2 重叠切片 + 整图多尺度融合检测：
+     * 解决高清图（如 2400x1800）直接压到 640x640 时丢弃 93% 像素导致散放/小件商品漏检的问题。
+     */
+    public List<ProductBox> detectProductsMultiScale(Bitmap src, float confThresh, float iouThresh, int maxBoxes) throws Exception {
+        int origW = src.getWidth();
+        int origH = src.getHeight();
+        List<ProductBox> allCandidates = new ArrayList<>();
+
+        // 1. 整图尺度检测（负责大件商品与整体定位）
+        allCandidates.addAll(detectProductsRaw(src, confThresh, 0f, 0f));
+
+        // 2. SAHI 2x2 重叠切片补检（每块覆盖 60% 宽 x 60% 高，重叠 20%，清晰度提升约 2.8 倍）
+        if (Math.max(origW, origH) >= 900) {
+            float tileConf = Math.max(0.22f, confThresh + 0.04f);
+            int tileW = Math.round(origW * 0.60f);
+            int tileH = Math.round(origH * 0.60f);
+            int[] xOffsets = new int[]{0, Math.max(0, origW - tileW)};
+            int[] yOffsets = new int[]{0, Math.max(0, origH - tileH)};
+            for (int oy : yOffsets) {
+                for (int ox : xOffsets) {
+                    int cw = Math.min(tileW, origW - ox);
+                    int ch = Math.min(tileH, origH - oy);
+                    if (cw < 200 || ch < 200) continue;
+                    Bitmap tile = Bitmap.createBitmap(src, ox, oy, cw, ch);
+                    try {
+                        List<ProductBox> tileBoxes = detectProductsRaw(tile, tileConf, (float) ox, (float) oy);
+                        for (ProductBox b : tileBoxes) {
+                            // 过滤被切片边缘严重截断的碎片框（宽或高占整图过大且贴着切片内边界的交给整图层）
+                            float bw = b.x2 - b.x1;
+                            float bh = b.y2 - b.y1;
+                            if (bw < Math.max(20f, origW * 0.025f) || bh < Math.max(20f, origH * 0.025f)) continue;
+                            allCandidates.add(b);
+                        }
+                    } finally {
+                        if (!tile.isRecycled()) tile.recycle();
+                    }
+                }
+            }
+        }
+
+        return nmsAndSortBoxes(allCandidates, iouThresh, maxBoxes, origW, origH, true);
+    }
+
+    private List<ProductBox> detectProductsRaw(Bitmap src, float confThresh, float offsetX, float offsetY) throws Exception {
         ensureYolo();
         YoloInput inp = prepareYoloInput(src);
 
@@ -334,11 +383,10 @@ public class OnnxVisionEngine {
                 y2 = Math.max(0f, Math.min(inp.origH, y2));
 
                 if ((x2 - x1) < minSide || (y2 - y1) < minSide) continue;
-                candidates.add(new ProductBox(x1, y1, x2, y2, conf));
+                candidates.add(new ProductBox(x1 + offsetX, y1 + offsetY, x2 + offsetX, y2 + offsetY, conf));
             }
         }
-
-        return nmsAndSortBoxes(candidates, iouThresh, maxBoxes, inp.origW, inp.origH, false);
+        return candidates;
     }
 
     private List<ProductBox> nmsAndSortBoxes(

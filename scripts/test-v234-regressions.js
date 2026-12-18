@@ -210,8 +210,8 @@ const tests = [
       const m = pluginSrc.match(/getFloat\("confThreshold",\s*([0-9.]+)f\)/);
       assert(m && parseFloat(m[1]) <= 0.22, 'SKU-110K confThreshold 应 <= 0.22 防漏检');
 
-      assert(readText('web/android/app/build.gradle').includes('versionName "2.3.5"'), 'Gradle 版本号应为 2.3.5');
-      assert(readText('scripts/pack-ota.js').includes("'2.3.5'"), 'OTA 脚本版本号应为 2.3.5');
+      assert(readText('web/android/app/build.gradle').includes('versionName "2.3.6"'), 'Gradle 版本号应为 2.3.6');
+      assert(readText('scripts/pack-ota.js').includes("'2.3.6'"), 'OTA 脚本版本号应为 2.3.6');
     },
   },
   {
@@ -254,6 +254,29 @@ const tests = [
       const drSrc = readText('web/src/utils/debugRecorder.js');
       assert(drSrc.includes('user cancelled photos app'), 'debugRecorder.js 应识别 User cancelled photos app');
       assert(drSrc.includes("'ui.cancel'"), '用户取消选图应记录为 info 级别 ui.cancel 而非 error');
+    },
+  },
+  {
+    name: '19. [v2.3.6] SAHI 2x2 重叠切片 + 整图多尺度 SKU-110K 防漏检回归',
+    fn() {
+      const onnxSrc = readText('web/android/app/src/main/java/fun/dongxiu/store/OnnxVisionEngine.java');
+      const pluginSrc = readText('web/android/app/src/main/java/fun/dongxiu/store/LocalVisionPlugin.java');
+      assert(onnxSrc.includes('detectProductsMultiScale'), 'OnnxVisionEngine.java 缺少 SAHI 多尺度切片检测方法');
+      assert(onnxSrc.includes('origW * 0.60f'), 'SAHI 2x2 重叠切片比例（60% 宽/高，20% 重叠）缺失');
+      assert(pluginSrc.includes('onnxEngine.detectProductsMultiScale'), 'LocalVisionPlugin.java 未调用 detectProductsMultiScale');
+      assert(pluginSrc.includes('"sku110k-sahi"'), 'detectorMode 应标记为 sku110k-sahi 便于云端对比');
+    },
+  },
+  {
+    name: '20. [v2.3.6] 调试模式支持单槽轻量缩略图（debugThumbnail <= 240KB）与在线 AI 明细埋点',
+    fn() {
+      const srvSrc = readText('server.js');
+      const drSrc = readText('web/src/utils/debugRecorder.js');
+      const vueSrc = readText('web/src/components/BatchRecognizeModal.vue');
+      assert(srvSrc.includes('body.debugThumbnail.length <= 240 * 1024'), 'server.js 缺少 debugThumbnail 体积上限保护');
+      assert(drSrc.includes('export function attachDebugThumbnail'), 'debugRecorder.js 缺少 attachDebugThumbnail');
+      assert(vueSrc.includes('attachDebugThumbnail(photoPreview.value)'), 'BatchRecognizeModal.vue 未在拍照/选图后附带调试缩略图');
+      assert(vueSrc.includes("recordDebugEvent('vision.online'"), 'BatchRecognizeModal.vue 缺少在线 AI 识别明细埋点');
     },
   },
 ];
