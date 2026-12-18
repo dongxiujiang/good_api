@@ -75,11 +75,14 @@
               <span>{{ m.name }}</span>
               <span v-if="m.recommendTag" class="vlm-rec-tag">{{ m.recommendTag }}</span>
             </div>
-            <span :class="['vlm-status-pill', m.downloaded ? 'ok' : 'idle']">
-              {{ m.downloaded ? `已下载 (${formatGb(m.diskBytes || m.approxBytes)})` : '未下载' }}
+            <span :class="['vlm-status-pill', m.downloaded ? 'ok' : (m.diskBytes > 0 ? 'warn' : 'idle')]">
+              {{ m.downloaded ? `已下载 (${formatGb(m.diskBytes || m.approxBytes)})` : (m.diskBytes > 0 ? `残留未完成 (${formatGb(m.diskBytes)})` : '未下载') }}
             </span>
           </div>
           <div class="muted-sm" style="margin: 4px 0 8px">{{ m.subtitle }}</div>
+          <div v-if="!m.downloaded && m.diskBytes > 0" class="muted-sm" style="color: #b45309; margin: -2px 0 8px">
+            ⚠️ 检测到残留文件约 {{ formatGb(m.diskBytes) }}{{ m.incompleteReason ? `（${m.incompleteReason}）` : '' }}，可续传下载或点击清理释放空间
+          </div>
 
           <div v-if="vlmProgress.active && vlmProgress.modelId === m.id" class="vlm-prog-wrap">
             <div class="vlm-prog-bar">
@@ -115,7 +118,16 @@
                 :disabled="vlmProgress.active || !isNativeApp"
                 @click="onDownloadVlmModel(m.id)"
               >
-                下载模型（{{ formatGb(m.approxBytes) }}）
+                {{ m.diskBytes > 0 ? `继续下载（${formatGb(m.approxBytes)}）` : `下载模型（${formatGb(m.approxBytes)}）` }}
+              </button>
+              <button
+                v-if="m.diskBytes > 0"
+                type="button"
+                class="btn-sm btn-danger-outline"
+                :disabled="vlmProgress.active || !isNativeApp"
+                @click="onDeleteVlmModel(m.id)"
+              >
+                清理残留 ({{ formatGb(m.diskBytes) }})
               </button>
             </template>
           </div>

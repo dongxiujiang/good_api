@@ -361,9 +361,9 @@
           </div>
 
           <div class="crop-editor-preview-row">
-            <div class="crop-preview-box">
+            <div class="crop-preview-box" role="button" tabindex="0" title="点击放大查看1:1封面" @click="cropPreviewZoomed = Boolean(cropEditor.preview)">
               <img v-if="cropEditor.preview" :src="cropEditor.preview" alt="封面预览" class="crop-live-preview" />
-              <span class="crop-preview-label">1:1 封面预览</span>
+              <span class="crop-preview-label">1:1 封面 · 点图放大</span>
             </div>
             <div class="crop-editor-actions">
               <button type="button" class="btn-sm" @click="adjustCropPad(0.06)">扩大一圈</button>
@@ -378,6 +378,14 @@
             <button type="button" class="btn btn-outline" @click="closeCropEditor">取消</button>
             <button type="button" class="btn btn-primary" @click="applyCropEditor">应用此封面</button>
           </div>
+        </div>
+      </div>
+
+      <!-- 1:1 封面放大预览遮罩 -->
+      <div v-if="cropPreviewZoomed && cropEditor.preview" class="crop-zoom-mask" @click="cropPreviewZoomed = false">
+        <div class="crop-zoom-card" @click.stop="cropPreviewZoomed = false">
+          <img :src="cropEditor.preview" alt="1:1 高清封面预览" class="crop-zoom-img" />
+          <div class="crop-zoom-tip">点击任意处关闭预览</div>
         </div>
       </div>
 
@@ -477,6 +485,7 @@ const cropEditor = ref({
   preview: '',
   customCover: false,
 });
+const cropPreviewZoomed = ref(false);
 let cropDragState = null;
 
 const photoPreview = ref('');
@@ -1676,5 +1685,37 @@ async function saveSelectedItems() {
   padding: 5px 10px;
   border-radius: 8px;
   cursor: pointer;
+}
+.crop-preview-box {
+  cursor: pointer;
+}
+.crop-zoom-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: rgba(15, 23, 42, 0.82);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.crop-zoom-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  max-width: 92vw;
+}
+.crop-zoom-img {
+  width: min(86vw, 420px);
+  height: min(86vw, 420px);
+  object-fit: contain;
+  background: #fff;
+  border-radius: 14px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+}
+.crop-zoom-tip {
+  color: #e2e8f0;
+  font-size: 13px;
 }
 </style>

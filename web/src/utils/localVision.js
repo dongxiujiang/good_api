@@ -980,7 +980,7 @@ export async function releaseVlmModel() {
   try { await LocalVision.releaseVlmModel(); } catch {}
 }
 
-function parseVlmJsonWithRescue(rawText) {
+export function parseVlmJsonWithRescue(rawText) {
   const cleaned = String(rawText || '')
     .replace(/<think>[\s\S]*?<\/think>/gi, '')
     .replace(/<think>[\s\S]*$/gi, '')
@@ -1072,11 +1072,12 @@ export async function identifySingleItemWithLocalVlm(
     ? `优先分类：[${existingCategories.slice(0, 24).join('、')}]，不匹配给2-4字零售分类。`
     : '分类给2-4字常见零售分类（如饮料、零食、日化、烟酒、粮油调味、方便速食）。';
 
-  const prompt = `你是零售商品建档审核专家。这是裁剪出的单件商品特写，高清包装文字：「${cleanOcr || '无文字'}」${bcHint}。
+  const prompt = `你是零售商品建档审核专家。这是裁剪出的单件商品特写，辅助 OCR 文字：「${cleanOcr || '无文字'}」${bcHint}。
 ${catHint}
 规则：
 1. 若画面不是实体零售商品（如电脑、显示器、键盘、鼠标、桌面、饭碗、人手、空背景），返回 {"ok":false}。
-2. 若是商品，结合画面和包装文字给出规范中文商品名 name（品牌+品名+口味/规格，严禁编造包装上没有的品牌）、分类 cat、规格 spec（如500ml，无则留空）。
+2. 辅助 OCR 常有错别字、形近字或漏字，必须以图片中商品包装上的实际印刷文字与外观为准，严禁盲抄不通顺的 OCR 错字。
+3. 给出规范中文商品名 name（品牌+品名+口味/规格，严禁编造包装上没有的品牌）、分类 cat、规格 spec（如500ml，无则留空）。
 只输出一行严格 JSON，不要解释：
 {"ok":true,"name":"商品名","cat":"分类","spec":"规格"}`;
 
@@ -1087,7 +1088,7 @@ ${catHint}
       imageBase64: cropBase64,
       modelId,
       prompt,
-      maxTokens: 160,
+      maxTokens: 110,
     });
   } catch (err) {
     recordDebugEvent('vision.vlm.error', `离线 VLM 单品失败 (${modelId})`, {

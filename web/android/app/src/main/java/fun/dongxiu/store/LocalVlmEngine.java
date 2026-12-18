@@ -205,8 +205,19 @@ public class LocalVlmEngine {
         return getPrivateModelDir(modelId);
     }
 
-    private boolean isModelDirComplete(File dir) {
-        if (dir == null || !dir.isDirectory() || !dir.canRead()) return false;
+    private String inspectModelDir(File dir) {
+        if (dir == null || !dir.exists()) return "目录不存在";
+        if (!dir.isDirectory() || !dir.canRead()) return "目录不可读";
+        // 若仍有未完成的 .part 或 .chunks，说明尚未下完
+        File[] children = dir.listFiles();
+        if (children != null) {
+            for (File f : children) {
+                String n = f.getName();
+                if (n.endsWith(".part") || n.endsWith(".chunks")) {
+                    return "存在未完成的临时分片(" + n + ")";
+                }
+            }
+        }
         File cfg = new File(dir, "config.json");
         File llmCfg = new File(dir, "llm_config.json");
         File llm = new File(dir, "llm.mnn");
@@ -214,20 +225,22 @@ public class LocalVlmEngine {
         File vis = new File(dir, "visual.mnn");
         File w1 = new File(dir, "llm.mnn.weight");
         File w2 = new File(dir, "visual.mnn.weight");
-        if (!cfg.exists() || !cfg.canRead() || cfg.length() < 20L) return false;
-        if (!llmCfg.exists() || !llmCfg.canRead() || llmCfg.length() < 50L) return false;
-        if (!llm.exists() || !llm.canRead() || !tok.exists() || !tok.canRead() || !vis.exists() || !vis.canRead()) return false;
-        if (!w1.exists() || !w1.canRead() || w1.length() < 100_000_000L) return false;
-        if (!w2.exists() || !w2.canRead() || w2.length() < 50_000_000L) return false;
-        // 若仍有未完成的 .part 或 .chunks，说明尚未下完
-        File[] children = dir.listFiles();
-        if (children != null) {
-            for (File f : children) {
-                String n = f.getName();
-                if (n.endsWith(".part") || n.endsWith(".chunks")) return false;
-            }
+        if (!cfg.exists() || !cfg.canRead() || cfg.length() < 20L) return "缺少或损坏 config.json";
+        if (!llmCfg.exists() || !llmCfg.canRead() || llmCfg.length() < 20L) return "缺少或损坏 llm_config.json";
+        if (!llm.exists() || !llm.canRead()) return "缺少 llm.mnn";
+        if (!tok.exists() || !tok.canRead()) return "缺少 tokenizer.txt";
+        if (!vis.exists() || !vis.canRead()) return "缺少 visual.mnn";
+        if (!w1.exists() || !w1.canRead() || w1.length() < 100_000_000L) {
+            return "llm.mnn.weight 不完整(" + (w1.exists() ? (w1.length() / (1024 * 1024)) + "MB" : "缺失") + ")";
         }
-        return true;
+        if (!w2.exists() || !w2.canRead() || w2.length() < 10_000_000L) {
+            return "visual.mnn.weight 不完整(" + (w2.exists() ? (w2.length() / (1024 * 1024)) + "MB" : "缺失") + ")";
+        }
+        return null;
+    }
+
+    private boolean isModelDirComplete(File dir) {
+        return inspectModelDir(dir) == null;
     }
 
     private File resolveExistingModelDir(String modelId) {
@@ -274,9 +287,17 @@ public class LocalVlmEngine {
             File existingDir = resolveExistingModelDir(spec.id);
             boolean ready = existingDir != null;
             boolean isPersistent = ready && existingDir.getAbsolutePath().startsWith(getSharedModelsRoot().getAbsolutePath());
-            long sizeBytes = ready
-                    ? getDirSize(existingDir)
-                    : Math.max(getDirSize(getSharedModelDir(spec.id)), getDirSize(getPrivateModelDir(spec.id)));
+            File sharedDir = getSharedModelDir(spec.id);
+            File privDir = getPrivateModelDir(spec.id);
+            long sharedSize = getDirSize(sharedDir);
+            long privSize = getDirSize(privDir);
+            long sizeBytes = ready ? getDirSize(existingDir) : Math.max(sharedSize, privSize);
+            String incompleteReason = "";
+            if (!ready && sizeBytes > 0L) {
+                File partialDir = sharedSize >= privSize ? sharedDir : privDir;
+                String r = inspectModelDir(partialDir);
+                incompleteReason = r != null ? r : "文件不完整";
+            }
 
             item.put("id", spec.id);
             item.put("name", spec.name);
@@ -288,6 +309,8 @@ public class LocalVlmEngine {
             item.put("persistent", isPersistent);
             item.put("storagePath", ready ? existingDir.getAbsolutePath() : "");
             item.put("diskBytes", sizeBytes);
+            item.put("hasPartialFiles", !ready && sizeBytes > 0L);
+            item.put("incompleteReason", incompleteReason);
             list.put(item);
         }
         res.put("models", list);

@@ -155,12 +155,32 @@ export function initDebugRecorder() {
 export function recordDebugEvent(category, message, data = null, level = 'info') {
   if (!debugState.active || !currentSession) return;
   const now = Date.now();
+  const catStr = String(category || 'app');
+  const lvlStr = String(level || 'info');
+  const msgStr = String(message || '').slice(0, 300);
+
+  // 对 5 秒内高频重复的 console.warn / console.error 做折叠去重，防止第三方插件刷爆事件槽
+  if ((catStr === 'console.error' || catStr === 'console.warn') && currentSession.events.length > 0) {
+    const prev = currentSession.events[currentSession.events.length - 1];
+    if (prev && prev.cat === catStr && prev.msg === msgStr) {
+      const prevTs = prev.lastTsMs || (currentSession.startedAtMs + prev.t);
+      if (now - prevTs <= 5000) {
+        prev.repeatCount = (prev.repeatCount || 1) + 1;
+        prev.lastTsMs = now;
+        prev.lastT = now - currentSession.startedAtMs;
+        if (lvlStr === 'error') debugState.errorCount += 1;
+        schedulePersistActive();
+        return;
+      }
+    }
+  }
+
   const entry = {
     t: now - currentSession.startedAtMs,
     ts: new Date(now).toISOString(),
-    cat: String(category || 'app'),
-    lvl: String(level || 'info'),
-    msg: String(message || '').slice(0, 300),
+    cat: catStr,
+    lvl: lvlStr,
+    msg: msgStr,
   };
   if (data !== null && data !== undefined) {
     entry.data = sanitizeValue(data, 0);
@@ -390,17 +410,28 @@ export async function stopAndUploadDebugSession({ apiBase, token, storeId, final
   }
 
   const now = Date.now();
+  const mergedFinalMeta = {
+    ...(finalMeta || {}),
+    storeId: (finalMeta && finalMeta.storeId) || storeId || '',
+  };
+  const cleanEvents = currentSession.events.map((e) => {
+    if (!e || e.lastTsMs === undefined) return e;
+    const copy = { ...e };
+    delete copy.lastTsMs;
+    return copy;
+  });
   const payload = {
     ...currentSession,
+    events: cleanEvents,
     endedAt: new Date(now).toISOString(),
     durationMs: Math.max(0, now - currentSession.startedAtMs),
-    finalMeta: sanitizeValue(finalMeta, 0),
+    finalMeta: sanitizeValue(mergedFinalMeta, 0),
     stats: {
-      eventCount: currentSession.events.length,
-      errorCount: currentSession.events.filter((e) => e.lvl === 'error').length,
-      warnCount: currentSession.events.filter((e) => e.lvl === 'warn').length,
-      httpCount: currentSession.events.filter((e) => e.cat === 'http' || e.cat === 'http.error').length,
-      visionCount: currentSession.events.filter((e) => String(e.cat).startsWith('vision')).length,
+      eventCount: cleanEvents.length,
+      errorCount: cleanEvents.reduce((acc, e) => acc + (e.lvl === 'error' ? (e.repeatCount || 1) : 0), 0),
+      warnCount: cleanEvents.reduce((acc, e) => acc + (e.lvl === 'warn' ? (e.repeatCount || 1) : 0), 0),
+      httpCount: cleanEvents.filter((e) => e.cat === 'http' || e.cat === 'http.error').length,
+      visionCount: cleanEvents.filter((e) => String(e.cat).startsWith('vision')).length,
     },
   };
   delete payload.startedAtMs;

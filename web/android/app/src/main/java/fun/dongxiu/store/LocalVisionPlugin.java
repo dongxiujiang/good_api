@@ -223,7 +223,7 @@ public class LocalVisionPlugin extends Plugin {
             call.reject("缺少图片数据");
             return;
         }
-        final float confThresh = call.getFloat("confThreshold", 0.25f);
+        final float confThresh = call.getFloat("confThreshold", 0.20f);
         final int maxItems = Math.max(1, Math.min(100, call.getInt("maxItems", 80)));
 
         executor.execute(() -> {
@@ -243,7 +243,7 @@ public class LocalVisionPlugin extends Plugin {
                         onnxEngine.detectProducts(bitmap, confThresh, 0.45f, maxItems);
                 String detectorMode = "sku110k";
                 if (boxes.isEmpty()) {
-                    boxes = onnxEngine.detectProducts(bitmap, 0.16f, 0.45f, maxItems);
+                    boxes = onnxEngine.detectProducts(bitmap, 0.14f, 0.45f, maxItems);
                 }
 
                 boolean fallbackWholeImage = false;

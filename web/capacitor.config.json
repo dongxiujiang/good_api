@@ -12,7 +12,8 @@
   },
   "plugins": {
     "CapacitorUpdater": {
-      "autoUpdate": false
+      "autoUpdate": false,
+      "statsUrl": ""
     },
     "SafeArea": {
       "statusBarStyle": "LIGHT",

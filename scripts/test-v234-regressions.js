@@ -1,0 +1,235 @@
+/**
+ * 东秀商品管理系统 全历史 Bug 回归自动化测试套件（覆盖 v2.3.0 ~ v2.3.4 全部遇到过的问题）
+ *
+ * 覆盖清单（14 项）：
+ *  1. [v2.3.0] Java 编译残留引用回归（OnnxVisionEngine / LocalVisionPlugin 无旧版 COCO/ML Kit 死引用）
+ *  2. [v2.3.0] 旧版整图 VLM 冗余函数清理回归（无 renderAnnotatedImage / analyzeBatchWithLocalVlm / refineBatchWithLocalVlm）
+ *  3. [v2.3.0 + v2.3.2] PP-ShiTuV2 向量库单例连接 & 内存缓存回归（visualIndex.js）
+ *  4. [v2.3.1] Qwen3.5 enable_thinking 作用域限定回归（仅 qwen3.5 生效，不误伤 Qwen3-VL）
+ *  5. [v2.3.1] nativeLoadModel 详细错误透传 + use_mmap 自动回退 + 可用内存诊断回归
+ *  6. [v2.3.2] Vue @click PointerEvent 误传 explicitModelId 回归（真机录屏根因）
+ *  7. [v2.3.2] 全局禁止 store.activeStoreId 拼写错误回归（应为 store.currentStoreId）
+ *  8. [v2.3.2] URL.createObjectURL 内存泄漏回归（setPreviewObjectUrl / revokeObjectURL）
+ *  9. [v2.3.2] aiAnalyzing 与 vlmBusy 状态解耦 + 实时进度条 + 持久错误横幅回归
+ * 10. [v2.3.2] 批量裁图原图单次解码缓存（loadImageCached）& VLM 输入 512px 缩放优化回归
+ * 11. [v2.3.3 + v2.3.4] 调试录制器防递归上报、5 秒高频报错折叠去重与 finalMeta.storeId 补齐
+ * 12. [v2.3.4] CapgoUpdater 统计上报彻底关闭回归（防止每秒报错刷屏 113 次）
+ * 13. [v2.3.4] 离线 VLM 模型目录完整性诊断（inspectModelDir / incompleteReason / 10MB 下限 / 清理残留入口）
+ * 14. [v2.3.4] 离线 VLM 防 OCR 错字提示词、JSON 容错抢救实测、裁剪预览放大、SKU-110K 阈值与版本号同步
+ */
+
+const fs = require('fs');
+const path = require('path');
+const assert = require('assert');
+
+const ROOT = path.resolve(__dirname, '..');
+
+function readText(relPath) {
+  return fs.readFileSync(path.join(ROOT, relPath), 'utf8');
+}
+
+function walkFiles(dir, exts, out = []) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (entry.name === 'node_modules' || entry.name === 'dist' || entry.name === 'build') continue;
+      walkFiles(full, exts, out);
+    } else if (exts.some((ext) => entry.name.endsWith(ext))) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+function loadParseVlmJsonWithRescue() {
+  const src = readText('web/src/utils/localVision.js');
+  const start = src.indexOf('export function parseVlmJsonWithRescue(');
+  assert(start >= 0, '未找到 parseVlmJsonWithRescue 导出函数');
+  const end = src.indexOf('\nconst VLM_DISTRACTOR_RE', start);
+  assert(end > start, '无法定位 parseVlmJsonWithRescue 结束位置');
+  const fnSrc = src.slice(start, end).replace(/^export\s+/, '');
+  return new Function(`${fnSrc}; return parseVlmJsonWithRescue;`)();
+}
+
+const tests = [
+  {
+    name: '1. [v2.3.0] Java 编译残留引用回归（无旧版 COCO / ML Kit ObjectDetection & ImageLabeling）',
+    fn() {
+      const pluginSrc = readText('web/android/app/src/main/java/fun/dongxiu/store/LocalVisionPlugin.java');
+      const onnxSrc = readText('web/android/app/src/main/java/fun/dongxiu/store/OnnxVisionEngine.java');
+      for (const forbidden of ['mlkit.vision.objects', 'mlkit.vision.label', 'objectDetector', 'imageLabeler']) {
+        assert(!pluginSrc.includes(forbidden), `LocalVisionPlugin.java 不应残留旧引用: ${forbidden}`);
+      }
+      for (const forbidden of ['yolo11n_640.onnx', 'cocoSession']) {
+        assert(!onnxSrc.includes(forbidden), `OnnxVisionEngine.java 不应残留旧引用: ${forbidden}`);
+      }
+      assert(onnxSrc.includes('sku110k-yolo11-n640.onnx'), '缺少 SKU-110K 检测模型引用');
+      assert(onnxSrc.includes('pp_shituv2_rec.onnx'), '缺少 PP-ShiTuV2 视觉特征模型引用');
+    },
+  },
+  {
+    name: '2. [v2.3.0] 旧版整图 VLM 冗余函数已彻底移除',
+    fn() {
+      const lvSrc = readText('web/src/utils/localVision.js');
+      for (const removed of ['function renderAnnotatedImage', 'function analyzeBatchWithLocalVlm', 'function refineBatchWithLocalVlm(']) {
+        assert(!lvSrc.includes(removed), `localVision.js 不应残留已废弃函数: ${removed}`);
+      }
+      assert(lvSrc.includes('export async function identifySingleItemWithLocalVlm'), '缺少单品精修函数');
+      assert(lvSrc.includes('export async function refineBatchPerItemWithLocalVlm'), '缺少逐件批量精修函数');
+    },
+  },
+  {
+    name: '3. [v2.3.0 + v2.3.2] PP-ShiTuV2 向量库单例 IDB 连接与内存缓存回归',
+    fn() {
+      const viSrc = readText('web/src/utils/visualIndex.js');
+      assert(viSrc.includes('storeRecordsCache'), 'visualIndex.js 缺少 storeRecordsCache 内存缓存');
+      assert(viSrc.includes('dbPromise') || viSrc.includes('cachedDb'), 'visualIndex.js 缺少单例 IndexedDB 连接复用');
+    },
+  },
+  {
+    name: '4. [v2.3.1] Qwen3.5 enable_thinking 作用域限定回归（不误伤 Qwen3-VL 2B/4B/8B）',
+    fn() {
+      const javaSrc = readText('web/android/app/src/main/java/fun/dongxiu/store/LocalVlmEngine.java');
+      const cppSrc = readText('web/android/app/src/main/cpp/mnn_vlm_jni.cpp');
+      assert(javaSrc.includes('qwen3.5'), 'LocalVlmEngine.java 必须按 qwen3.5 判断 disableThinking');
+      assert(cppSrc.includes('if (disableThinking)'), 'mnn_vlm_jni.cpp 中 enable_thinking 必须受 if (disableThinking) 保护');
+    },
+  },
+  {
+    name: '5. [v2.3.1] nativeLoadModel 详细错误透传 + use_mmap 自动回退 + 内存诊断回归',
+    fn() {
+      const cppSrc = readText('web/android/app/src/main/cpp/mnn_vlm_jni.cpp');
+      const javaSrc = readText('web/android/app/src/main/java/fun/dongxiu/store/LocalVlmEngine.java');
+      assert(cppSrc.includes('use_mmap'), 'mnn_vlm_jni.cpp 缺少 use_mmap 回退逻辑');
+      assert(cppSrc.includes('ERR:'), 'mnn_vlm_jni.cpp 必须返回 ERR: 详细错误字符串');
+      assert(javaSrc.includes('private native String nativeLoadModel'), 'nativeLoadModel 返回类型必须为 String 而非 boolean');
+      assert(javaSrc.includes('ActivityManager.MemoryInfo'), 'LocalVlmEngine.java 缺少可用内存诊断');
+    },
+  },
+  {
+    name: '6. [v2.3.2] Vue @click PointerEvent 误传 explicitModelId 回归（真机录屏根因）',
+    fn() {
+      const vueSrc = readText('web/src/components/BatchRecognizeModal.vue');
+      assert(vueSrc.includes('@click="runLocalVlmWholeImageAnalysis()"'), '模板必须显式无参调用 runLocalVlmWholeImageAnalysis()');
+      assert(!vueSrc.includes('@click="runLocalVlmWholeImageAnalysis"'), '禁止不带括号绑定，否则会传入 PointerEvent');
+      assert(vueSrc.includes("typeof explicitModelId === 'string'"), '函数内必须校验 explicitModelId 为字符串');
+    },
+  },
+  {
+    name: '7. [v2.3.2] 全前端源码禁止出现 store.activeStoreId 拼写错误',
+    fn() {
+      const files = walkFiles(path.join(ROOT, 'web', 'src'), ['.js', '.vue']);
+      for (const f of files) {
+        const content = fs.readFileSync(f, 'utf8');
+        assert(!content.includes('store.activeStoreId'), `${path.relative(ROOT, f)} 出现错误拼写 store.activeStoreId`);
+      }
+    },
+  },
+  {
+    name: '8. [v2.3.2] URL.createObjectURL 内存泄漏防护回归',
+    fn() {
+      const vueSrc = readText('web/src/components/BatchRecognizeModal.vue');
+      assert(vueSrc.includes('function setPreviewObjectUrl'), '缺少 setPreviewObjectUrl 管理函数');
+      assert(vueSrc.includes('URL.revokeObjectURL'), '缺少 URL.revokeObjectURL 释放逻辑');
+    },
+  },
+  {
+    name: '9. [v2.3.2] aiAnalyzing 与 vlmBusy 状态解耦 + 实时进度条 + 持久错误横幅回归',
+    fn() {
+      const vueSrc = readText('web/src/components/BatchRecognizeModal.vue');
+      assert(vueSrc.includes('const vlmBusy = ref(false)'), '缺少独立 vlmBusy 状态');
+      assert(vueSrc.includes('vlmProgressText'), '缺少 vlmProgressText 实时进度提示');
+      assert(vueSrc.includes('vlmNotice'), '缺少 vlmNotice 持久错误提示栏');
+    },
+  },
+  {
+    name: '10. [v2.3.2] 批量裁图单次解码缓存 & VLM 输入 512px 缩放优化回归',
+    fn() {
+      const lvSrc = readText('web/src/utils/localVision.js');
+      const javaSrc = readText('web/android/app/src/main/java/fun/dongxiu/store/LocalVlmEngine.java');
+      assert(lvSrc.includes('function loadImageCached('), 'localVision.js 缺少 loadImageCached 原图单次解码缓存');
+      assert(javaSrc.includes('512'), 'LocalVlmEngine.java 应将 VLM 输入图缩放至 512 匹配 ViT');
+    },
+  },
+  {
+    name: '11. [v2.3.3 + v2.3.4] 调试录制器防递归上报、5 秒高频报错折叠去重与 storeId 补齐',
+    fn() {
+      const src = readText('web/src/utils/debugRecorder.js');
+      assert(src.includes('/api/debug/session'), 'debugRecorder.js 必须跳过自身上传接口防止递归死循环');
+      assert(src.includes('repeatCount'), 'debugRecorder.js 缺少 repeatCount 去重折叠逻辑');
+      assert(src.includes('now - prevTs <= 5000'), 'debugRecorder.js 缺少 5 秒去重窗口');
+      assert(src.includes('mergedFinalMeta'), 'debugRecorder.js 未补齐 finalMeta.storeId');
+      assert(src.includes('delete copy.lastTsMs'), 'debugRecorder.js 上传前未清理内部字段 lastTsMs');
+    },
+  },
+  {
+    name: '12. [v2.3.4] CapgoUpdater 统计上报已彻底关闭（防止每秒报错刷屏 113 次）',
+    fn() {
+      const cfg1 = JSON.parse(readText('web/capacitor.config.json'));
+      const cfg2 = JSON.parse(readText('web/android/app/src/main/assets/capacitor.config.json'));
+      for (const [label, cfg] of [['web/capacitor.config.json', cfg1], ['android assets/capacitor.config.json', cfg2]]) {
+        assert.strictEqual(cfg.plugins?.CapacitorUpdater?.autoUpdate, false, `${label}: autoUpdate 必须为 false`);
+        assert.strictEqual(cfg.plugins?.CapacitorUpdater?.statsUrl, '', `${label}: statsUrl 必须为空字符串以关闭统计上报`);
+      }
+    },
+  },
+  {
+    name: '13. [v2.3.4] 离线 VLM 模型完整性诊断与 8.69GB 残留文件清理入口',
+    fn() {
+      const javaSrc = readText('web/android/app/src/main/java/fun/dongxiu/store/LocalVlmEngine.java');
+      assert(javaSrc.includes('private String inspectModelDir(File dir)'), '缺少 inspectModelDir 诊断方法');
+      assert(javaSrc.includes('item.put("incompleteReason", incompleteReason)'), 'getStatus 未输出 incompleteReason');
+      assert(javaSrc.includes('item.put("hasPartialFiles"'), 'getStatus 未输出 hasPartialFiles');
+      assert(javaSrc.includes('w2.length() < 10_000_000L'), 'visual.mnn.weight 下限应放宽至 10MB');
+
+      const vueSrc = readText('web/src/views/BackupView.vue');
+      assert(vueSrc.includes('m.incompleteReason'), 'BackupView.vue 未展示模型不完整原因');
+      assert(vueSrc.includes('清理残留'), 'BackupView.vue 缺少一键清理残余模型按钮');
+    },
+  },
+  {
+    name: '14. [v2.3.4] VLM 防 OCR 错字提示词、JSON 容错抢救、裁剪预览放大、SKU-110K 阈值与版本同步',
+    fn() {
+      const lvSrc = readText('web/src/utils/localVision.js');
+      assert(lvSrc.includes('严禁盲抄不通顺的 OCR 错字'), '单品提示词缺少防 OCR 错字误导指令');
+      assert(lvSrc.includes('maxTokens: 110'), '单品 maxTokens 应控制在 110');
+
+      const parseVlm = loadParseVlmJsonWithRescue();
+      assert.strictEqual(parseVlm('```json {"ok": true, "name": "维他奶", "cat": "饮料", "spec": ""} ```').name, '维他奶');
+      assert.strictEqual(parseVlm('```json {"ok":true,"name":"益达口香糖","cat":"零食","spec":""} ```').name, '益达口香糖');
+      assert.strictEqual(parseVlm('{"ok":true,"name":"恩济堂枇杷秋梨膏","cat":"饮料","spec":""}').name, '恩济堂枇杷秋梨膏');
+      assert.strictEqual(parseVlm('<think>分析中...</think>{"ok":true,"name":"康师傅冰红茶","cat":"饮料","spec":"500ml"}').spec, '500ml');
+      assert.strictEqual(parseVlm('<think>未闭合思考被截断...'), null);
+      assert.strictEqual(parseVlm('{"ok":true,"name":"农夫山泉矿泉水","cat":"饮').name, '农夫山泉矿泉水');
+      assert.strictEqual(parseVlm('{"ok":false}').ok, false);
+
+      const vueSrc = readText('web/src/components/BatchRecognizeModal.vue');
+      assert(vueSrc.includes('cropPreviewZoomed') && vueSrc.includes('crop-zoom-mask'), '裁剪弹窗缺少 1:1 封面点击放大功能');
+
+      const pluginSrc = readText('web/android/app/src/main/java/fun/dongxiu/store/LocalVisionPlugin.java');
+      const m = pluginSrc.match(/getFloat\("confThreshold",\s*([0-9.]+)f\)/);
+      assert(m && parseFloat(m[1]) <= 0.22, 'SKU-110K confThreshold 应 <= 0.22 防漏检');
+
+      assert(readText('web/android/app/build.gradle').includes('versionName "2.3.4"'), 'Gradle 版本号应为 2.3.4');
+      assert(readText('scripts/pack-ota.js').includes("'2.3.4'"), 'OTA 脚本版本号应为 2.3.4');
+    },
+  },
+];
+
+let passed = 0;
+let failed = 0;
+const t0 = Date.now();
+
+for (const t of tests) {
+  try {
+    t.fn();
+    console.log(`  ✓ ${t.name}`);
+    passed++;
+  } catch (err) {
+    console.error(`  ✗ ${t.name}\n    -> ${err.message}`);
+    failed++;
+  }
+}
+
+console.log(`\n全历史回归测试完成：${passed}/${tests.length} 通过，${failed} 失败（耗时 ${Date.now() - t0}ms）`);
+process.exit(failed > 0 ? 1 : 0);
