@@ -210,8 +210,8 @@ const tests = [
       const m = pluginSrc.match(/getFloat\("confThreshold",\s*([0-9.]+)f\)/);
       assert(m && parseFloat(m[1]) <= 0.22, 'SKU-110K confThreshold 应 <= 0.22 防漏检');
 
-      assert(readText('web/android/app/build.gradle').includes('versionName "2.3.7"'), 'Gradle 版本号应为 2.3.7');
-      assert(readText('scripts/pack-ota.js').includes("'2.3.7'"), 'OTA 脚本版本号应为 2.3.7');
+      assert(readText('web/android/app/build.gradle').includes('versionName "2.3.8"'), 'Gradle 版本号应为 2.3.8');
+      assert(readText('scripts/pack-ota.js').includes("'2.3.8'"), 'OTA 脚本版本号应为 2.3.8');
     },
   },
   {
@@ -300,7 +300,7 @@ const tests = [
       // 直接加载 normalizeVlmBbox 做单元测试
       const lvSrc = readText('web/src/utils/localVision.js');
       const startIdx = lvSrc.indexOf('export function normalizeVlmBbox');
-      const endIdx = lvSrc.indexOf('/**\n * 离线多模态大模型「整图一步定位', startIdx);
+      const endIdx = lvSrc.indexOf('const VLM_LAZY_CATEGORY_RE', startIdx);
       assert(startIdx > 0 && endIdx > startIdx, '未找到 normalizeVlmBbox 导出函数');
       const fnCode = lvSrc.slice(startIdx, endIdx).replace('export function normalizeVlmBbox', 'function normalizeVlmBbox');
       const normalizeVlmBbox = new Function(`${fnCode}; return normalizeVlmBbox;`)();
@@ -338,10 +338,85 @@ const tests = [
     fn() {
       const vueSrc = readText('web/src/components/BatchRecognizeModal.vue');
       const applyIdx = vueSrc.indexOf('async function applyVisionItems');
-      const applyBody = vueSrc.slice(applyIdx, applyIdx + 3400);
+      const applyBody = vueSrc.slice(applyIdx, applyIdx + 4800);
       assert(applyBody.includes('extractProductEmbedding(cropBase64)'), 'applyVisionItems 应在安卓端为每件商品补提 PP-ShiTuV2 512 维指纹');
       assert(applyBody.includes('searchSimilarProduct(embedding'), 'applyVisionItems 应使用 512 维指纹检索已入库商品');
       assert(applyBody.includes('embedding,') && applyBody.includes('visualMatch,'), 'applyVisionItems 映射结果应包含 embedding 与 visualMatch');
+    },
+  },
+  {
+    name: '25. [v2.3.8] fuseVlmItemWithOcr 真实 4 件商品单元测试（反规格幻觉 + 品牌纠偏 + 消除偷懒分类「其他」）',
+    fn() {
+      const lvSrc = readText('web/src/utils/localVision.js');
+      const noiseStart = lvSrc.indexOf('const NOISE_PATTERNS =');
+      const catEnd = lvSrc.indexOf('const VISUAL_LABEL_ZH =');
+      const fuseStart = lvSrc.indexOf('const VLM_LAZY_CATEGORY_RE =');
+      const fuseEnd = lvSrc.indexOf('/**\n * 离线多模态大模型「整图一步定位', fuseStart);
+      assert(noiseStart > 0 && catEnd > noiseStart && fuseStart > 0 && fuseEnd > fuseStart, '未找到 fuseVlmItemWithOcr 源码片段');
+      const code =
+        lvSrc.slice(noiseStart, catEnd) +
+        '\n' +
+        lvSrc.slice(fuseStart, fuseEnd).replace('export function fuseVlmItemWithOcr', 'function fuseVlmItemWithOcr') +
+        '\nreturn fuseVlmItemWithOcr;';
+      const fuseVlmItemWithOcr = new Function(code)();
+
+      // 1. 益达：VLM 乱编 10g -> OCR 真实「净含量56克」覆盖；且补全「无糖口香糖」
+      const r1 = fuseVlmItemWithOcr(
+        { name: '益达 口香糖', category: '零食', attrs: [{ key: '规格', value: '薄荷味 10g' }] },
+        '新升级\n益\n约40粒\n无糖口香糖含木糖醇\n净含量56克',
+        [{ text: '无糖口香糖含木糖醇', confidence: 0.96 }, { text: '净含量56克', confidence: 0.95 }],
+        ['饮料', '零食', '其他']
+      );
+      assert.strictEqual(r1.name, '益达无糖口香糖', '应从 OCR 补全无糖修饰词');
+      assert.strictEqual(r1.attrs[0]?.value, '56克', '应以 OCR 真实净含量 56克 覆盖 VLM 幻觉 10g');
+
+      // 2. 凤凰单丛茶：VLM 看糊「木东方」+ 偷懒分类「其他」-> OCR「嘉木东来」纠偏 + 分类改为「茶饮」
+      const r2 = fuseVlmItemWithOcr(
+        { name: '木东方 凤凰单丛茶', category: '其他', attrs: [{ key: '规格', value: '净含量:100克' }] },
+        '嘉木东来\n凤凰单丛茶\n乌龙茶',
+        [{ text: '嘉木东来', confidence: 0.92 }, { text: '凤凰单丛茶', confidence: 0.95 }],
+        ['饮料', '零食', '其他']
+      );
+      assert.strictEqual(r2.name, '嘉木东来 凤凰单丛茶', 'OCR 高置信度重叠品牌应纠偏「木东方」为「嘉木东来」');
+      assert.strictEqual(r2.category, '茶饮', '应消除偷懒分类「其他」，归入「茶饮」');
+      assert.strictEqual(r2.attrs.length, 0, 'OCR 有字但未见 100克 时应剔除 VLM 猜测规格');
+
+      // 3. 枇杷秋梨膏：消除偷懒分类「其他」并剔除未在 OCR 出现的 100ml 幻觉规格
+      const r3 = fuseVlmItemWithOcr(
+        { name: '恩济堂 枇杷秋梨膏', category: '其他', attrs: [{ key: '规格', value: '100ml' }] },
+        '恩济堂\n枇杷秋梨膏',
+        [{ text: '恩济堂', confidence: 0.94 }, { text: '枇杷秋梨膏', confidence: 0.96 }],
+        ['饮料', '零食', '其他']
+      );
+      assert.strictEqual(r3.category, '冲调饮品', '秋梨膏应归入「冲调饮品」而非「其他」');
+      assert.strictEqual(r3.attrs.length, 0, 'OCR 未见 100ml 时应清空猜测规格');
+
+      // 4. luckin coffee 英文品牌规范化为中文「瑞幸咖啡浓缩咖啡液」
+      const r4 = fuseVlmItemWithOcr(
+        { name: 'luckin coffee 浓缩液', category: '饮料', attrs: [] },
+        'luckin coffee\n浓缩咖啡液',
+        [{ text: '浓缩咖啡液', confidence: 0.93 }],
+        ['饮料', '零食']
+      );
+      assert.strictEqual(r4.name, '瑞幸咖啡浓缩咖啡液', 'luckin coffee 应规范化为瑞幸咖啡浓缩咖啡液');
+    },
+  },
+  {
+    name: '26. [v2.3.8] 离线整图提示词禁止「其他」与编造规格，9B/8B 整图分辨率升至 728px',
+    fn() {
+      const lvSrc = readText('web/src/utils/localVision.js');
+      assert(lvSrc.includes('严禁填「其他」或「未分类」'), '整图提示词应明确禁止填写「其他」');
+      assert(lvSrc.includes('严禁猜测 10g/100ml/100克'), '整图提示词应明确禁止猜测不存在的规格数字');
+      assert(lvSrc.includes("modelId === 'qwen3.5-9b' || modelId === 'qwen3-vl-8b' ? 728 : 616"), '9B/8B 整图分辨率应提升至 728');
+    },
+  },
+  {
+    name: '27. [v2.3.8] applyVisionItems 接入原图高分辨率 PP-OCRv5 + PP-ShiTuV2 融合校对与云端埋点',
+    fn() {
+      const vueSrc = readText('web/src/components/BatchRecognizeModal.vue');
+      assert(vueSrc.includes('analyzeCropWithLocalOcrAndEmbedding'), 'BatchRecognizeModal.vue 应调用 analyzeCropWithLocalOcrAndEmbedding');
+      assert(vueSrc.includes('fuseVlmItemWithOcr('), 'BatchRecognizeModal.vue 应调用 fuseVlmItemWithOcr 进行 OCR 融合校对');
+      assert(vueSrc.includes("recordDebugEvent('vision.ocr.fuse'"), '应上报 vision.ocr.fuse 埋点以便对比校对前后变化');
     },
   },
 ];

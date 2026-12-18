@@ -448,6 +448,8 @@ import {
   saveVisionPrefs,
   getVlmModelsStatus,
   extractProductEmbedding,
+  analyzeCropWithLocalOcrAndEmbedding,
+  fuseVlmItemWithOcr,
   identifySingleItemWithLocalVlm,
   analyzeWholeImageWithLocalVlm,
   refineBatchPerItemWithLocalVlm,
@@ -1012,12 +1014,11 @@ async function applyVisionItems(data, prevLocalItems = []) {
 
   const seenNames = new Map();
   const mapped = [];
+  const fuseLogs = [];
   for (let i = 0; i < aiItems.length; i++) {
     const it = aiItems[i];
-    const name = String(it.name || '').trim();
-    const rawCat = String(it.category || '').trim();
-    const matchedCat = store.categories.find((c) => c === rawCat) || '';
-    const suggestedCat = matchedCat ? '' : rawCat;
+    const origName = String(it.name || '').trim();
+    const origCat = String(it.category || '').trim();
 
     let bestLocal = null;
     let bestIoU = 0.3;
@@ -1030,16 +1031,54 @@ async function applyVisionItems(data, prevLocalItems = []) {
     }
     const finalBox = it.box;
     const cropBase64 = await cropImageByBox(photoPreview.value, finalBox, 0.14, 600, true);
-    const barcode = bestLocal?.barcode || '';
+    let barcode = bestLocal?.barcode || '';
+    let ocrFullText = bestLocal?.ocrText || '';
+    let ocrLines = [];
     let embedding = Array.isArray(bestLocal?.embedding) && bestLocal.embedding.length >= 64
       ? bestLocal.embedding
       : [];
+
+    if (isLocalVisionSupported() && finalBox) {
+      const tightOcrCrop = await cropImageByBox(photoPreview.value, finalBox, 0.06, 960, false);
+      const localCropRes = await analyzeCropWithLocalOcrAndEmbedding(tightOcrCrop || cropBase64);
+      if (localCropRes.fullText) ocrFullText = localCropRes.fullText;
+      if (localCropRes.lines.length > 0) ocrLines = localCropRes.lines;
+      if (!barcode && localCropRes.barcodes.length > 0) barcode = localCropRes.barcodes[0];
+      if (embedding.length < 64 && localCropRes.embedding.length >= 64) {
+        embedding = localCropRes.embedding;
+      }
+    }
     if (embedding.length < 64 && cropBase64 && isLocalVisionSupported()) {
       const extracted = await extractProductEmbedding(cropBase64);
       if (Array.isArray(extracted) && extracted.length >= 64) {
         embedding = extracted;
       }
     }
+
+    const rawAttrsBefore = Array.isArray(it.attrs) ? it.attrs : (Array.isArray(it.specs) ? it.specs : []);
+    const fused = fuseVlmItemWithOcr(
+      { name: origName, category: origCat, attrs: rawAttrsBefore },
+      ocrFullText,
+      ocrLines,
+      store.categories
+    );
+    const name = fused.name || origName;
+    const rawCat = fused.category || origCat;
+    const matchedCat = store.categories.find((c) => c === rawCat) || '';
+    const suggestedCat = matchedCat ? '' : rawCat;
+
+    fuseLogs.push({
+      i: i + 1,
+      rawName: origName,
+      fusedName: name,
+      rawCat: origCat,
+      fusedCat: rawCat,
+      specBefore: rawAttrsBefore.map((s) => s?.value || '').filter(Boolean).join(' '),
+      specAfter: fused.attrs.map((s) => s.value).filter(Boolean).join(' '),
+      ocrText: ocrFullText.replace(/\s+/g, ' ').trim().slice(0, 96),
+      embDim: embedding.length,
+    });
+
     const visualMatch = embedding.length >= 64
       ? searchSimilarProduct(embedding, store.currentStoreId || '', 0.72)
       : null;
@@ -1064,7 +1103,6 @@ async function applyVisionItems(data, prevLocalItems = []) {
       }
     }
 
-    const rawAttrs = Array.isArray(it.attrs) ? it.attrs : (Array.isArray(it.specs) ? it.specs : []);
     mapped.push({
       index: i + 1,
       confidence: Number(it.confidence) || 0.92,
@@ -1075,19 +1113,24 @@ async function applyVisionItems(data, prevLocalItems = []) {
       embedding,
       visualMatch,
       name,
-      candidates: [name],
+      candidates: fused.candidates.length ? fused.candidates : [name],
       category: matchedCat,
       suggestedCategory: suggestedCat,
       categorySource: matchedCat ? 'ai-exact' : 'ai-suggest',
       barcode,
-      attrs: rawAttrs
-        .filter((s) => s && (s.key || s.value))
-        .map((s) => ({ key: String(s.key || '').trim(), value: String(s.value || '').trim() })),
+      attrs: fused.attrs,
+      ocrText: ocrFullText.replace(/\s+/g, ' ').trim().slice(0, 140),
       price: visualMatch?.price ? String(visualMatch.price) : '',
       purchasePrice: '',
       selected: !duplicate && Boolean(name),
       duplicate,
-      rawLineCount: 1,
+      rawLineCount: Math.max(1, ocrLines.length),
+    });
+  }
+  if (fuseLogs.length > 0) {
+    recordDebugEvent('vision.ocr.fuse', `高清 OCR 与指纹融合校对完成：${fuseLogs.length} 件`, {
+      model: aiModelUsed.value,
+      items: fuseLogs.slice(0, 15),
     });
   }
   items.value = mapped;
