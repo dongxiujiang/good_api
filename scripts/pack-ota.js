@@ -5,7 +5,7 @@ const path = require('path');
 
 const distDir = path.resolve(process.argv[2] || path.join(__dirname, '..', 'web', 'dist'));
 const outDir = path.resolve(process.argv[3] || path.join(__dirname, '..', 'bundled-apk'));
-const baseVersion = process.env.APP_VERSION || '2.3.12';
+const baseVersion = process.env.APP_VERSION || '2.3.13';
 const commit = (process.env.GITHUB_SHA || process.env.BUILD_COMMIT || '').slice(0, 7);
 
 if (!fs.existsSync(path.join(distDir, 'index.html'))) {
@@ -32,7 +32,7 @@ const meta = {
   sha256,
   size: buf.length,
   builtAt: new Date().toISOString(),
-  notes: process.env.OTA_NOTES || 'v2.3.12：同品牌不同颜色/口味包装自动合并为同一单品并保留全部视觉特征；过滤乱码 OCR、32px 网格对齐与相邻同尺寸参考消除模型瞎猜',
+  notes: process.env.OTA_NOTES || 'v2.3.13：密集货架坐标塌缩自动切换 SKU-110K；无品牌通用名自动补全 OCR 真实品牌（恩济堂/瑞幸咖啡）；优化疑难小图复核顺序确保双瓶自动合并保留特征',
 };
 
 fs.writeFileSync(path.join(outDir, 'ota-meta.json'), JSON.stringify(meta, null, 2), 'utf-8');

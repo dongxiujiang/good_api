@@ -210,8 +210,8 @@ const tests = [
       const m = pluginSrc.match(/getFloat\("confThreshold",\s*([0-9.]+)f\)/);
       assert(m && parseFloat(m[1]) <= 0.22, 'SKU-110K confThreshold 应 <= 0.22 防漏检');
 
-      assert(readText('web/android/app/build.gradle').includes('versionName "2.3.12"'), 'Gradle 版本号应为 2.3.12');
-      assert(readText('scripts/pack-ota.js').includes("'2.3.12'"), 'OTA 脚本版本号应为 2.3.12');
+      assert(readText('web/android/app/build.gradle').includes('versionName "2.3.13"'), 'Gradle 版本号应为 2.3.13');
+      assert(readText('scripts/pack-ota.js').includes("'2.3.13'"), 'OTA 脚本版本号应为 2.3.13');
     },
   },
   {
@@ -509,7 +509,7 @@ const tests = [
     fn() {
       const lvSrc = readText('web/src/utils/localVision.js');
       const selStart = lvSrc.indexOf('export function selectSuspectItemsForVlmRecheck');
-      const selEnd = lvSrc.indexOf('/**\n * 过滤掉低质量乱码 OCR', selStart);
+      const selEnd = lvSrc.indexOf('/**\n * 检测离线整图 VLM', selStart);
       assert(selStart >= 0 && selEnd > selStart, '未找到 selectSuspectItemsForVlmRecheck');
       const selectSuspect = new Function(
         lvSrc.slice(selStart, selEnd).replace('export function ', 'function ') +
@@ -608,6 +608,89 @@ const tests = [
 
       const vueSrc = readText('web/src/components/BatchRecognizeModal.vue');
       assert(vueSrc.includes('siblingHint'), '特写复核应传入同排相邻同尺寸已确认单品参考 siblingHint');
+    },
+  },
+  {
+    name: '34. [v2.3.13] 无品牌通用名 OCR 自动补全品牌（「枇杷秋梨膏」->「恩济堂 枇杷秋梨膏」、「浓缩咖啡液」->「瑞幸咖啡 浓缩咖啡液」）',
+    fn() {
+      const lvSrc = readText('web/src/utils/localVision.js');
+      const noiseStart = lvSrc.indexOf('const NOISE_PATTERNS =');
+      const catEnd = lvSrc.indexOf('const VISUAL_LABEL_ZH =');
+      const fuseStart = lvSrc.indexOf('const VLM_LAZY_CATEGORY_RE =');
+      const fuseEnd = lvSrc.indexOf('/**\n * 从整图定位结果中筛选', fuseStart);
+      const fuseVlmItemWithOcr = new Function(
+        lvSrc.slice(noiseStart, catEnd) +
+          '\n' +
+          lvSrc.slice(fuseStart, fuseEnd).replace('export function fuseVlmItemWithOcr', 'function fuseVlmItemWithOcr') +
+          '\nreturn fuseVlmItemWithOcr;'
+      )();
+
+      // 真实云端日志 dbg_1797574920129_d1fpal Event [9] #2：诚实无品牌「枇杷秋梨膏」+ OCR「恩济堂」
+      const r2 = fuseVlmItemWithOcr(
+        { name: '枇杷秋梨膏', category: '冲调饮品', attrs: [] },
+        '元告 0 RttN 示与 恩济堂 枇杷 秋梨膏 PIPA PIPAQIULIGAO 净含量：480克 L',
+        [
+          { text: '元告', confidence: 0.89 },
+          { text: '恩济堂', confidence: 0.96 },
+          { text: '枇杷', confidence: 0.95 },
+          { text: '秋梨膏', confidence: 0.97 },
+          { text: '净含量：480克', confidence: 0.98 },
+        ],
+        ['饮料', '零食', '其他']
+      );
+      assert.strictEqual(r2.name, '恩济堂 枇杷秋梨膏', '无品牌通用名「枇杷秋梨膏」应自动补全 OCR 品牌「恩济堂」');
+      assert.strictEqual(r2.attrs[0]?.value, '480克', '应保留 OCR 真实规格 480克');
+
+      // 真实云端日志 Event [9] #5：诚实无品牌「浓缩咖啡液」+ OCR「luckincoffe」
+      const r5 = fuseVlmItemWithOcr(
+        { name: '浓缩咖啡液', category: '饮料', attrs: [] },
+        'luckincoffe CONCENTRATE LIQUID COFFEE 啡液 浓缩 啡 0糖0脂 量：25ml 生娜风味',
+        [{ text: '浓缩', confidence: 0.95 }, { text: '量：25ml', confidence: 0.94 }],
+        ['饮料', '零食']
+      );
+      assert.strictEqual(r5.name, '瑞幸咖啡 浓缩咖啡液', '无品牌通用名「浓缩咖啡液」应识别 OCR luckin 并补全「瑞幸咖啡」');
+      assert.strictEqual(r5.attrs[0]?.value, '25ml', '应提取 OCR 规格 25ml');
+    },
+  },
+  {
+    name: '35. [v2.3.13] 密集货架 VLM 坐标塌缩检测（isDegenerateVlmBoxes）与复核顺序优先高 OCR 商品（#3 先于 #4）',
+    fn() {
+      const lvSrc = readText('web/src/utils/localVision.js');
+      const selStart = lvSrc.indexOf('export function selectSuspectItemsForVlmRecheck');
+      const selEnd = lvSrc.indexOf('/**\n * 过滤掉低质量乱码 OCR', selStart);
+      const mod = new Function(
+        lvSrc.slice(selStart, selEnd).replace(/export function /g, 'function ') +
+          '\nreturn { selectSuspectItemsForVlmRecheck, isDegenerateVlmBoxes };'
+      )();
+
+      // 1. 真实云端日志 Event [18] 冷柜 7 个等差步进微小假框，必须被识别为退化并切回 SKU-110K
+      const coolerItems = Array.from({ length: 7 }, (_, k) => ({
+        name: '瓶装饮料',
+        category: '饮料',
+        box: { x: 0.19 + k * 0.029, y: 0.355, w: 0.029, h: 0.035 },
+      }));
+      assert.strictEqual(mod.isDegenerateVlmBoxes(coolerItems), true, '冷柜 7 个微小等差步进假框必须判为退化');
+
+      // 2. 真实云端日志 Event [8] 桌面 5 件正常商品不得误判为退化
+      const deskItems = [
+        { name: '凤凰单丛茶', box: { x: 0, y: 0, w: 0.446, h: 0.666 } },
+        { name: '枇杷秋梨膏', box: { x: 0.436, y: 0.052, w: 0.11, h: 0.514 } },
+        { name: '口香糖', box: { x: 0.546, y: 0.358, w: 0.1, h: 0.208 } },
+        { name: '口香糖', box: { x: 0.646, y: 0.35, w: 0.11, h: 0.216 } },
+        { name: '浓缩咖啡液', box: { x: 0.796, y: 0.375, w: 0.17, h: 0.325 } },
+      ];
+      assert.strictEqual(mod.isDegenerateVlmBoxes(deskItems), false, '正常 5 件桌面商品不得误判为退化');
+
+      // 3. 复核顺序：#3（有中文 OCR）必须排在 #4（无中文 OCR「RIGU」）之前，以便把 #3 确认结果作为 siblingHint 传给 #4
+      const recheckItems = [
+        { index: 1, name: '凤凰单丛茶', rawVlmName: '凤凰单丛茶', box: { x: 0, y: 0, w: 0.446, h: 0.666 }, ocrText: '凤凰单丛茶' },
+        { index: 2, name: '恩济堂 枇杷秋梨膏', rawVlmName: '枇杷秋梨膏', box: { x: 0.436, y: 0.052, w: 0.11, h: 0.514 }, ocrText: '恩济堂 枇杷 秋梨膏' },
+        { index: 3, name: '无糖口香糖', rawVlmName: '口香糖', box: { x: 0.546, y: 0.358, w: 0.1, h: 0.208 }, ocrText: '新升级 益 无糖口香糖含不地器' },
+        { index: 4, name: '口香糖', rawVlmName: '口香糖', box: { x: 0.646, y: 0.35, w: 0.11, h: 0.216 }, ocrText: 'RIGU' },
+        { index: 5, name: '瑞幸咖啡 浓缩咖啡液', rawVlmName: '浓缩咖啡液', box: { x: 0.796, y: 0.375, w: 0.17, h: 0.325 }, ocrText: 'luckincoffe 浓缩 咖啡液' },
+      ];
+      const suspects = mod.selectSuspectItemsForVlmRecheck(recheckItems, 2);
+      assert.deepStrictEqual(suspects.map((s) => s.index), [2, 3], '高 OCR 的 #3(idx=2) 必须先于弱 OCR 的 #4(idx=3) 复核');
     },
   },
 ];

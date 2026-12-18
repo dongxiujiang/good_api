@@ -1258,7 +1258,23 @@ async function runLocalVlmWholeImageAnalysis(explicitModelId = '', inheritedRunI
           recheckMs += Number(singleRes?.elapsedMs || 0);
           let afterName = beforeName;
           let afterCat = beforeCat;
-          if (singleRes?.applied && singleRes.ok && singleRes.name) {
+          if (singleRes?.applied && !singleRes.ok) {
+            if (siblingHint) {
+              // 倾斜/反光小瓶单看返回 ok:false，但紧邻同排同尺寸已确认单品（如两瓶益达）时，归入该单品并保留其外观特征
+              targetItem.name = siblingHint;
+              if (matchedSibling?.cat) {
+                const sibMatchedCat = store.categories.find((c) => c === matchedSibling.cat) || '';
+                targetItem.category = sibMatchedCat;
+                targetItem.suggestedCategory = sibMatchedCat ? '' : matchedSibling.cat;
+              }
+              afterName = siblingHint;
+              afterCat = matchedSibling?.cat || beforeCat;
+              recheckFixed++;
+            } else if (Number(targetItem.box?.w || 1) < 0.08 && !sanitizeOcrForPrompt(targetItem.ocrText || '')) {
+              // 无相邻参考且极小无字框被特写明确否决（如冷柜边框假框），标记剔除
+              targetItem._dropAfterRecheck = true;
+            }
+          } else if (singleRes?.applied && singleRes.ok && singleRes.name) {
             const singleSpecs = singleRes.spec ? [{ key: '规格', value: singleRes.spec }] : [];
             const refused = fuseVlmItemWithOcr(
               { name: singleRes.name, category: singleRes.cat || beforeCat, attrs: singleSpecs },
@@ -1268,12 +1284,12 @@ async function runLocalVlmWholeImageAnalysis(explicitModelId = '', inheritedRunI
             );
             let nextName = refused.name || singleRes.name;
             const nextRawCat = refused.category || singleRes.cat || beforeCat;
-            // 反幻觉兜底：若 OCR 无有效文字、模型只吐出 <=2 字无依据词（如「达咩」），且同排相邻同尺寸已确认同品类单品，则直接归入该单品并保留其外观特征
+            // 反幻觉兜底：若 OCR 无有效文字、模型只吐出 <=2 字无依据词（如「达咩」）或仅通用词（如「口香糖」），且同排相邻同尺寸已确认同品类单品，则直接归入该单品并保留其外观特征
             const cleanOcrHint = sanitizeOcrForPrompt(targetItem.ocrText || '');
+            const isGenericSubOfSibling = siblingHint && nextName && siblingHint.includes(nextName) && siblingHint.length > nextName.length;
             if (
               siblingHint &&
-              nextName.replace(/\s+/g, '').length <= 2 &&
-              !cleanOcrHint &&
+              (isGenericSubOfSibling || (nextName.replace(/\s+/g, '').length <= 2 && !cleanOcrHint)) &&
               (!matchedSibling.cat || matchedSibling.cat === nextRawCat)
             ) {
               nextName = siblingHint;
@@ -1320,6 +1336,10 @@ async function runLocalVlmWholeImageAnalysis(explicitModelId = '', inheritedRunI
           });
         }
 
+        // 剔除特写复核明确否决的非商品假框
+        if (items.value.some((it) => it._dropAfterRecheck)) {
+          items.value = items.value.filter((it) => !it._dropAfterRecheck).map((it, idx) => ({ ...it, index: idx + 1 }));
+        }
         // 复核完成后按「同品牌不同颜色/口味包装视为同一单品并保留全部视觉特征」重算合并与勾选状态
         mergeSameSkuVariants(items.value, store.goodsList);
         recordDebugEvent('vision.vlm.recheck', `疑难小图特写复核完成：复核 ${recheckLogs.length} 件，纠偏 ${recheckFixed} 件`, {

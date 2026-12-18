@@ -1206,12 +1206,15 @@ export function fuseVlmItemWithOcr(item = {}, ocrFullText = '', ocrLines = [], e
     }
   }
 
-  // 2. 缺失修饰词补全
+  // 2. 缺失修饰词与缺品牌补全
   if (name.includes('口香糖') && !name.includes('无糖') && flatOcr.includes('无糖口香糖')) {
     name = name.replace(/\s*口香糖/, '无糖口香糖');
   }
   if (name === '瑞幸咖啡' && flatOcr.includes('浓缩') && (flatOcr.includes('啡液') || flatOcr.includes('咖啡液'))) {
     name = '瑞幸咖啡浓缩咖啡液';
+  }
+  if (/^(?:浓缩)?咖啡液$/.test(name) && /luckin|瑞幸/i.test(rawOcr)) {
+    name = `瑞幸咖啡 ${name}`;
   }
 
   // 3. 高置信度 OCR 品牌纠偏、幻觉名救援与图文冲突检测
@@ -1282,10 +1285,11 @@ export function fuseVlmItemWithOcr(item = {}, ocrFullText = '', ocrLines = [], e
     let prefix = '';
     let suffix = '';
     const spaceParts = name.split(/\s+/);
+    const isExactBrandlessCore = /^(枇杷秋梨膏|秋梨膏|凤凰单丛茶|单丛茶|浓缩咖啡液|咖啡液|无糖口香糖|口香糖)$/.test(name);
     if (spaceParts.length >= 2) {
       prefix = spaceParts[0];
       suffix = spaceParts.slice(1).join(' ');
-    } else {
+    } else if (!isExactBrandlessCore) {
       // 尝试按已知品名核心词切分无空格前缀（如 马谛诗 + 枇杷秋梨膏）
       const coreMatch = name.match(/^([\u4e00-\u9fa5]{2,4})(枇杷秋梨膏|秋梨膏|凤凰单丛茶|单丛茶|无糖口香糖|口香糖|浓缩咖啡液|咖啡液)$/);
       if (coreMatch) {
@@ -1323,6 +1327,19 @@ export function fuseVlmItemWithOcr(item = {}, ocrFullText = '', ocrLines = [], e
       }
       if (bestBrand) {
         name = `${bestBrand} ${suffix}`;
+      }
+    } else if (!prefix && /^(枇杷秋梨膏|秋梨膏|凤凰单丛茶|单丛茶|浓缩咖啡液|咖啡液|无糖口香糖|口香糖)$/.test(name)) {
+      // 3c. VLM 诚实输出无品牌通用名（如「枇杷秋梨膏」）时，若高清 OCR 读出明确中文品牌（如「恩济堂」），自动补全品牌前缀
+      const genericNonBrandRe = /^(乌龙茶|绿茶|红茶|白茶|黑茶|花茶|茶饮|饮料|零食|饮品|咖啡|原味|无糖|净含量|新升级|浓缩|中国|北京|原叶|特级|精选|配料|成分|元告|示与|花香浓郁|醇爽回甘)$/;
+      for (const line of cleanLines) {
+        if (line.conf < 0.88) continue;
+        const t = line.text.replace(/\s+/g, '');
+        if (!/^[\u4e00-\u9fa5]{2,4}$/.test(t) || name.includes(t) || genericNonBrandRe.test(t)) continue;
+        // 优先匹配常见品牌字尾（堂/记/坊/轩/阁/园/茶/达/幸/牛/利/康/旺）或 >=3 字高置信品牌词
+        if (t.length >= 3 || /[堂记坊轩阁园达幸]/.test(t)) {
+          name = `${t} ${name}`;
+          break;
+        }
       }
     }
   }
@@ -1387,11 +1404,11 @@ export function selectSuspectItemsForVlmRecheck(mappedItems = [], maxRecheck = 2
     let priority = 0;
     const reasons = [];
     if (it?.ocrContradiction) {
-      priority += 3;
+      priority += 4;
       reasons.push('ocr-contradiction');
     }
     if (isDupSmall) {
-      priority += 2;
+      priority += 3;
       reasons.push('dup-small-box');
     }
     if (isWeakSmall) {
@@ -1399,11 +1416,54 @@ export function selectSuspectItemsForVlmRecheck(mappedItems = [], maxRecheck = 2
       reasons.push('weak-ocr-small');
     }
     if (priority > 0) {
-      scored.push({ index: i, priority, reasons });
+      // 同为小框复核时，优先复核 OCR 信息更丰富的那一件（例如先确认 #3 益达，再把 #3 作为参考传给弱 OCR 的 #4）
+      scored.push({ index: i, priority, ocrZhLen, reasons });
     }
   }
-  scored.sort((a, b) => b.priority - a.priority || a.index - b.index);
+  scored.sort((a, b) => {
+    const aHasDup = a.reasons.includes('dup-small-box');
+    const bHasDup = b.reasons.includes('dup-small-box');
+    if (aHasDup && bHasDup && a.ocrZhLen !== b.ocrZhLen) {
+      return b.ocrZhLen - a.ocrZhLen;
+    }
+    return b.priority - a.priority || b.ocrZhLen - a.ocrZhLen || a.index - b.index;
+  });
   return scored.slice(0, maxRecheck);
+}
+
+/**
+ * 检测离线整图 VLM 是否在密集货架（如便利店冷柜）发生「微小坐标等差步进塌缩」：
+ * 例如在冷柜边框上连续生成 7 个 2.9%×3.5% 的相同「瓶装饮料」假框。
+ * 命中时拒绝该退化结果，让上层自动切换专为密集货架设计的 SKU-110K 检测器。
+ */
+export function isDegenerateVlmBoxes(items = []) {
+  if (!Array.isArray(items) || items.length < 4) return false;
+  let tinyCount = 0;
+  for (const it of items) {
+    const b = it?.box || {};
+    const w = Number(b.w || 0);
+    const h = Number(b.h || 0);
+    if (w < 0.045 || h < 0.05 || w * h < 0.0025) {
+      tinyCount++;
+    }
+  }
+  if (tinyCount / items.length >= 0.7) return true;
+
+  const first = items[0];
+  const firstBox = first?.box || {};
+  let cloneCount = 0;
+  for (const it of items) {
+    const b = it?.box || {};
+    if (
+      String(it?.name || '') === String(first?.name || '') &&
+      Math.abs(Number(b.w || 0) - Number(firstBox.w || 0)) < 0.006 &&
+      Math.abs(Number(b.h || 0) - Number(firstBox.h || 0)) < 0.006 &&
+      Math.abs(Number(b.y || 0) - Number(firstBox.y || 0)) < 0.008
+    ) {
+      cloneCount++;
+    }
+  }
+  return cloneCount >= 4 && cloneCount / items.length >= 0.7;
 }
 
 /**
@@ -1573,6 +1633,26 @@ export async function analyzeWholeImageWithLocalVlm(
       box,
       confidence: Number(it.confidence) || 0.9,
     });
+  }
+
+  if (isDegenerateVlmBoxes(normalizedItems)) {
+    recordDebugEvent('vision.vlm.whole.degenerate', `检测到密集货架整图坐标塌缩（${normalizedItems.length} 个微小假框），自动切换 SKU-110K 货架检测`, {
+      modelId,
+      maxSide,
+      elapsedMs,
+      itemCount: normalizedItems.length,
+      scene: String(parsed?.scene || '').trim(),
+      sampleBox: normalizedItems[0]?.box || null,
+    }, 'warn');
+    return {
+      applied: false,
+      degenerate: true,
+      model: `离线整图定位 · ${formatVlmShortName(modelId)}`,
+      scene: String(parsed?.scene || '').trim(),
+      elapsedMs,
+      rawPreview: rawText.replace(/\s+/g, ' ').trim().slice(0, 120),
+      items: [],
+    };
   }
 
   recordDebugEvent('vision.vlm.whole', `离线整图定位完成 (${modelId})：${normalizedItems.length} 件`, {
