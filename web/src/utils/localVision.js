@@ -1049,7 +1049,157 @@ export function parseVlmJsonWithRescue(rawText) {
   return rescued.length > 0 ? { scene, items: rescued } : null;
 }
 
-const VLM_DISTRACTOR_RE = /^(笔记本电脑|笔记本|台式电脑|电脑|显示器|电脑屏幕|屏幕|键盘|鼠标|插线板|排插|电源适配器|充电线|数据线|桌子|椅子|办公桌|书桌|货架|人体|手臂|手指)$/;
+const VLM_DISTRACTOR_RE = /^(笔记本电脑|笔记本|台式电脑|电脑|显示器|电脑屏幕|屏幕|键盘|键盘按键|按键|键帽|鼠标|插线板|排插|电源适配器|充电线|数据线|桌子|椅子|办公桌|书桌|货架|人体|手臂|手指)$/;
+
+/**
+ * 将 Qwen-VL 返回的 bbox_2d（支持 0~1000 归一化 [xmin,ymin,xmax,ymax]、0~1 归一化数组、或 {x,y,w,h}）
+ * 统一规范为 { x, y, w, h }（0~1），并剔除无效/过小退化框。
+ */
+export function normalizeVlmBbox(rawBox) {
+  if (!rawBox) return null;
+  let x1;
+  let y1;
+  let x2;
+  let y2;
+  if (Array.isArray(rawBox) && rawBox.length >= 4) {
+    const nums = rawBox.slice(0, 4).map((v) => Number(v));
+    if (nums.some((n) => !Number.isFinite(n))) return null;
+    const maxVal = Math.max(...nums.map((n) => Math.abs(n)));
+    const scale = maxVal > 1.5 ? 1000 : 1;
+    x1 = nums[0] / scale;
+    y1 = nums[1] / scale;
+    x2 = nums[2] / scale;
+    y2 = nums[3] / scale;
+  } else if (typeof rawBox === 'object') {
+    const x = Number(rawBox.x);
+    const y = Number(rawBox.y);
+    const w = Number(rawBox.w);
+    const h = Number(rawBox.h);
+    if (![x, y, w, h].every(Number.isFinite)) return null;
+    const maxVal = Math.max(Math.abs(x), Math.abs(y), Math.abs(w), Math.abs(h));
+    const scale = maxVal > 1.5 ? 1000 : 1;
+    x1 = x / scale;
+    y1 = y / scale;
+    x2 = (x + w) / scale;
+    y2 = (y + h) / scale;
+  } else {
+    return null;
+  }
+  if (x2 < x1) [x1, x2] = [x2, x1];
+  if (y2 < y1) [y1, y2] = [y2, y1];
+  x1 = Math.max(0, Math.min(0.98, x1));
+  y1 = Math.max(0, Math.min(0.98, y1));
+  x2 = Math.max(x1, Math.min(1, x2));
+  y2 = Math.max(y1, Math.min(1, y2));
+  const w = x2 - x1;
+  const h = y2 - y1;
+  if (w < 0.025 || h < 0.025) return null;
+  return { x: x1, y: y1, w, h };
+}
+
+/**
+ * 离线多模态大模型「整图一步定位 + 识名 + 分类」：
+ * 直接发挥 Qwen3.5-9B / Qwen3-VL 原生视觉定位能力（bbox_2d 0~1000），
+ * 1 次推理同时完成全部商品定位与命名，彻底解决 SKU-110K 对近景/桌面大件商品漏检及误框键盘按键问题。
+ */
+export async function analyzeWholeImageWithLocalVlm(
+  imageDataUrl,
+  existingCategories = [],
+  modelId = 'qwen3-vl-8b'
+) {
+  if (!Capacitor.isNativePlatform()) {
+    throw new Error('离线视觉大模型仅在安卓客户端可用');
+  }
+  const catHint = existingCategories.length > 0
+    ? `优先复用分类：[${existingCategories.slice(0, 28).join('、')}]，不匹配给2-4字常见零售分类。`
+    : '分类给2-4字常见零售分类（如饮料、零食、茶饮、冲调饮品、日化、烟酒、粮油调味）。';
+
+  const prompt = `你是专业零售商品上架专家。仔细观察整张照片，找出画面中所有真正需要上架的待售商品：
+1. 严格忽略背景与办公杂物：笔记本电脑、键盘、键盘按键、鼠标、显示器、桌子、数据线、人手，绝对不要列出。
+2. 以包装真实印刷文字和外观为准，给出完整中文商品名 name（品牌+品名，严禁编造），分类 cat，规格 spec（可见则填，无则留空）。${catHint}
+3. 为每件商品输出 0~1000 归一化边界框 bbox_2d:[xmin,ymin,xmax,ymax]，紧贴商品外边缘。同款重复只保留最清晰的1件，最多15件。
+只输出严格单行 JSON，不要解释：
+{"scene":"一句话场景","items":[{"name":"商品名","cat":"分类","spec":"规格","bbox_2d":[xmin,ymin,xmax,ymax]}]}`;
+
+  const t0 = Date.now();
+  const maxSide = modelId === 'qwen3.5-9b' || modelId === 'qwen3-vl-8b' ? 672 : 616;
+  let rawRes;
+  try {
+    rawRes = await LocalVision.analyzeImageWithVlm({
+      imageBase64: imageDataUrl,
+      modelId,
+      prompt,
+      maxTokens: 560,
+      maxSide,
+    });
+  } catch (err) {
+    recordDebugEvent('vision.vlm.whole.error', `离线整图定位失败 (${modelId})`, {
+      modelId,
+      maxSide,
+      durationMs: Date.now() - t0,
+      error: err?.message || String(err),
+    }, 'error');
+    throw err;
+  }
+
+  const rawText = String(rawRes?.rawText || '');
+  const elapsedMs = Number(rawRes?.elapsedMs || (Date.now() - t0));
+  const parsed = parseVlmJsonWithRescue(rawText);
+  const rawItems = Array.isArray(parsed?.items) ? parsed.items : [];
+
+  const seenNames = new Set();
+  const normalizedItems = [];
+  for (const it of rawItems) {
+    if (!it || typeof it !== 'object') continue;
+    const name = String(it.name || '').trim();
+    if (!name || VLM_DISTRACTOR_RE.test(name)) continue;
+    const box = normalizeVlmBbox(it.bbox_2d || it.bbox || it.box);
+    if (!box) continue;
+    const normKey = name.toLowerCase().replace(/\s+/g, '');
+    if (seenNames.has(normKey)) continue;
+    seenNames.add(normKey);
+
+    const cat = String(it.cat || it.category || '').trim();
+    const specStr = String(it.spec || '').trim();
+    const specs = Array.isArray(it.specs)
+      ? it.specs
+      : (specStr ? [{ key: '规格', value: specStr }] : []);
+
+    normalizedItems.push({
+      name,
+      category: cat,
+      specs,
+      box,
+      confidence: Number(it.confidence) || 0.9,
+    });
+  }
+
+  recordDebugEvent('vision.vlm.whole', `离线整图定位完成 (${modelId})：${normalizedItems.length} 件`, {
+    modelId,
+    maxSide,
+    elapsedMs,
+    parsedOk: Boolean(parsed),
+    rawItemCount: rawItems.length,
+    itemCount: normalizedItems.length,
+    scene: String(parsed?.scene || '').trim(),
+    items: normalizedItems.slice(0, 15).map((it, idx) => ({
+      i: idx + 1,
+      name: it.name,
+      category: it.category,
+      box: it.box,
+    })),
+    rawPreview: rawText.replace(/\s+/g, ' ').trim().slice(0, 260),
+  }, normalizedItems.length > 0 ? 'info' : 'warn');
+
+  return {
+    applied: normalizedItems.length > 0,
+    model: `离线整图定位 · ${formatVlmShortName(modelId)}`,
+    scene: String(parsed?.scene || '').trim(),
+    elapsedMs,
+    rawPreview: rawText.replace(/\s+/g, ' ').trim().slice(0, 120),
+    items: normalizedItems,
+  };
+}
 
 /**
  * 单品高清离线 VLM 精修：

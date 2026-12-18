@@ -428,6 +428,7 @@ public class LocalVisionPlugin extends Plugin {
         String modelId = call.getString("modelId", "qwen3-vl-4b");
         String prompt = call.getString("prompt", "");
         int maxTokens = Math.min(3072, Math.max(64, call.getInt("maxTokens", 2048)));
+        int maxSide = Math.min(896, Math.max(320, call.getInt("maxSide", 512)));
         if (imageBase64 == null || imageBase64.isEmpty()) {
             call.reject("缺少 imageBase64 参数");
             return;
@@ -441,7 +442,7 @@ public class LocalVisionPlugin extends Plugin {
                     call.reject("无法解析图片数据");
                     return;
                 }
-                String rawText = ensureVlmEngine().analyzeImage(modelId, bitmap, prompt, maxTokens);
+                String rawText = ensureVlmEngine().analyzeImage(modelId, bitmap, prompt, maxTokens, maxSide);
                 long elapsedMs = System.currentTimeMillis() - t0;
                 JSObject res = new JSObject();
                 res.put("rawText", rawText);

@@ -321,7 +321,8 @@ public class OnnxVisionEngine {
 
         // 2. SAHI 2x2 重叠切片补检（每块覆盖 60% 宽 x 60% 高，重叠 20%，清晰度提升约 2.8 倍）
         if (Math.max(origW, origH) >= 900) {
-            float tileConf = Math.max(0.22f, confThresh + 0.04f);
+            float tileConf = Math.max(0.32f, confThresh + 0.12f);
+            float imgArea = Math.max(1f, (float) origW * origH);
             int tileW = Math.round(origW * 0.60f);
             int tileH = Math.round(origH * 0.60f);
             int[] xOffsets = new int[]{0, Math.max(0, origW - tileW)};
@@ -335,10 +336,11 @@ public class OnnxVisionEngine {
                     try {
                         List<ProductBox> tileBoxes = detectProductsRaw(tile, tileConf, (float) ox, (float) oy);
                         for (ProductBox b : tileBoxes) {
-                            // 过滤被切片边缘严重截断的碎片框（宽或高占整图过大且贴着切片内边界的交给整图层）
+                            // 过滤微小碎片框（如键盘按键、价签等，单边 < 4.5% 或面积 < 整图 0.35%）
                             float bw = b.x2 - b.x1;
                             float bh = b.y2 - b.y1;
-                            if (bw < Math.max(20f, origW * 0.025f) || bh < Math.max(20f, origH * 0.025f)) continue;
+                            if (bw < Math.max(36f, origW * 0.045f) || bh < Math.max(36f, origH * 0.045f)) continue;
+                            if ((bw * bh) / imgArea < 0.0035f) continue;
                             allCandidates.add(b);
                         }
                     } finally {
@@ -413,15 +415,23 @@ public class OnnxVisionEngine {
             }
         }
 
-        // 若存在多个有效目标，剔除占满整张图 (>82% 面积) 的背景大框
+        // 若存在多个有效目标，剔除占满整张图 (>82% 面积) 的背景大框，以及相对正常商品过小的杂物碎片 (<0.35% 面积，如键盘按键)
         if (dropGiantContainer && kept.size() >= 2) {
             float imgArea = Math.max(1f, (float) origW * origH);
+            boolean hasNormalProduct = false;
+            for (ProductBox b : kept) {
+                float ratio = ((b.x2 - b.x1) * (b.y2 - b.y1)) / imgArea;
+                if (ratio >= 0.010f && ratio <= 0.82f) {
+                    hasNormalProduct = true;
+                    break;
+                }
+            }
             List<ProductBox> filtered = new ArrayList<>(kept.size());
             for (ProductBox b : kept) {
-                float area = (b.x2 - b.x1) * (b.y2 - b.y1);
-                if (area / imgArea <= 0.82f) {
-                    filtered.add(b);
-                }
+                float ratio = ((b.x2 - b.x1) * (b.y2 - b.y1)) / imgArea;
+                if (ratio > 0.82f) continue;
+                if (hasNormalProduct && ratio < 0.0035f) continue;
+                filtered.add(b);
             }
             if (!filtered.isEmpty()) {
                 kept = filtered;

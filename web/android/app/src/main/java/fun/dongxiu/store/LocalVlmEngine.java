@@ -828,6 +828,10 @@ public class LocalVlmEngine {
     }
 
     public synchronized String analyzeImage(String modelId, Bitmap bitmap, String prompt, int maxTokens) throws Exception {
+        return analyzeImage(modelId, bitmap, prompt, maxTokens, 512);
+    }
+
+    public synchronized String analyzeImage(String modelId, Bitmap bitmap, String prompt, int maxTokens, int maxSideHint) throws Exception {
         if (!nativeReady) {
             throw new IllegalStateException("离线大模型引擎未就绪：" + (nativeLoadError != null ? nativeLoadError : "请安装最新 APK"));
         }
@@ -889,7 +893,7 @@ public class LocalVlmEngine {
         File imgFile = new File(tmpDir, "input.jpg");
         int w = bitmap.getWidth();
         int h = bitmap.getHeight();
-        int maxSide = 512;
+        int maxSide = Math.min(896, Math.max(320, maxSideHint));
         Bitmap scaled = bitmap;
         if (w > maxSide || h > maxSide) {
             float ratio = Math.min((float) maxSide / w, (float) maxSide / h);

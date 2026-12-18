@@ -210,8 +210,8 @@ const tests = [
       const m = pluginSrc.match(/getFloat\("confThreshold",\s*([0-9.]+)f\)/);
       assert(m && parseFloat(m[1]) <= 0.22, 'SKU-110K confThreshold 应 <= 0.22 防漏检');
 
-      assert(readText('web/android/app/build.gradle').includes('versionName "2.3.6"'), 'Gradle 版本号应为 2.3.6');
-      assert(readText('scripts/pack-ota.js').includes("'2.3.6'"), 'OTA 脚本版本号应为 2.3.6');
+      assert(readText('web/android/app/build.gradle').includes('versionName "2.3.7"'), 'Gradle 版本号应为 2.3.7');
+      assert(readText('scripts/pack-ota.js').includes("'2.3.7'"), 'OTA 脚本版本号应为 2.3.7');
     },
   },
   {
@@ -277,6 +277,71 @@ const tests = [
       assert(drSrc.includes('export function attachDebugThumbnail'), 'debugRecorder.js 缺少 attachDebugThumbnail');
       assert(vueSrc.includes('attachDebugThumbnail(photoPreview.value)'), 'BatchRecognizeModal.vue 未在拍照/选图后附带调试缩略图');
       assert(vueSrc.includes("recordDebugEvent('vision.online'"), 'BatchRecognizeModal.vue 缺少在线 AI 识别明细埋点');
+    },
+  },
+  {
+    name: '21. [v2.3.7] SAHI 微小杂物过滤（杜绝误框键盘按键 0.1% 面积碎片）',
+    fn() {
+      const onnxSrc = readText('web/android/app/src/main/java/fun/dongxiu/store/OnnxVisionEngine.java');
+      assert(onnxSrc.includes('origW * 0.045f'), 'SAHI 切片最小单边过滤应提升至 4.5%');
+      assert(onnxSrc.includes('< 0.0035f'), '缺少整图面积 < 0.35% 的微小按键/碎片过滤');
+      assert(onnxSrc.includes('Math.max(0.32f, confThresh + 0.12f)'), 'SAHI 切片置信度阈值应 >= 0.32 防低分误报');
+      assert(onnxSrc.includes('hasNormalProduct'), 'nmsAndSortBoxes 应保留正常商品并剔除微小碎片');
+    },
+  },
+  {
+    name: '22. [v2.3.7] 离线 VLM 支持整图高清分辨率（maxSide 可配）与 bbox_2d 归一化解析单元测试',
+    fn() {
+      const vlmSrc = readText('web/android/app/src/main/java/fun/dongxiu/store/LocalVlmEngine.java');
+      const pluginSrc = readText('web/android/app/src/main/java/fun/dongxiu/store/LocalVisionPlugin.java');
+      assert(vlmSrc.includes('int maxSideHint'), 'LocalVlmEngine.analyzeImage 应支持自定义 maxSideHint');
+      assert(pluginSrc.includes('call.getInt("maxSide", 512)'), 'LocalVisionPlugin.analyzeImageWithVlm 应接收 maxSide 参数');
+
+      // 直接加载 normalizeVlmBbox 做单元测试
+      const lvSrc = readText('web/src/utils/localVision.js');
+      const startIdx = lvSrc.indexOf('export function normalizeVlmBbox');
+      const endIdx = lvSrc.indexOf('/**\n * 离线多模态大模型「整图一步定位', startIdx);
+      assert(startIdx > 0 && endIdx > startIdx, '未找到 normalizeVlmBbox 导出函数');
+      const fnCode = lvSrc.slice(startIdx, endIdx).replace('export function normalizeVlmBbox', 'function normalizeVlmBbox');
+      const normalizeVlmBbox = new Function(`${fnCode}; return normalizeVlmBbox;`)();
+
+      // Qwen 0~1000 bbox_2d 格式
+      const b1 = normalizeVlmBbox([0, 0, 440, 645]);
+      assert(b1 && Math.abs(b1.w - 0.44) < 1e-6 && Math.abs(b1.h - 0.645) < 1e-6, '0~1000 bbox_2d 转换错误');
+      // 0~1 归一化格式
+      const b2 = normalizeVlmBbox([0.552, 0.338, 0.67, 0.578]);
+      assert(b2 && Math.abs(b2.x - 0.552) < 1e-6 && Math.abs(b2.w - 0.118) < 1e-6, '0~1 bbox_2d 转换错误');
+      // {x,y,w,h} 对象格式
+      const b3 = normalizeVlmBbox({ x: 0.432, y: 0.047, w: 0.13, h: 0.528 });
+      assert(b3 && Math.abs(b3.y - 0.047) < 1e-6 && Math.abs(b3.h - 0.528) < 1e-6, '对象 box 转换错误');
+      // 过小退化框（如键盘按键 0.015x0.015）必须丢弃
+      assert.strictEqual(normalizeVlmBbox([540, 640, 555, 655]), null, '过小退化框应被丢弃');
+      // 非法输入安全返回 null
+      assert.strictEqual(normalizeVlmBbox(null), null);
+      assert.strictEqual(normalizeVlmBbox(['bad', 0, 100, 100]), null);
+    },
+  },
+  {
+    name: '23. [v2.3.7] 离线大模型模式优先走「整图一步定位+识名」（摆脱 SKU-110K 漏检瓶颈）且防二次重入',
+    fn() {
+      const lvSrc = readText('web/src/utils/localVision.js');
+      const vueSrc = readText('web/src/components/BatchRecognizeModal.vue');
+      assert(lvSrc.includes('export async function analyzeWholeImageWithLocalVlm'), 'localVision.js 缺少 analyzeWholeImageWithLocalVlm');
+      assert(lvSrc.includes("recordDebugEvent('vision.vlm.whole'"), '离线整图定位缺少 vision.vlm.whole 云端明细埋点');
+      assert(vueSrc.includes('analyzeWholeImageWithLocalVlm'), 'BatchRecognizeModal.vue 未接入离线整图一步定位');
+      assert(vueSrc.includes('let triedWholeVlm = false'), 'processImageBlob 缺少 triedWholeVlm 防回退重复调用保护');
+      assert(vueSrc.includes("detectorMode.value === 'sku110k-sahi'"), 'detectorModeLabel 缺少 sku110k-sahi 标签展示');
+    },
+  },
+  {
+    name: '24. [v2.3.7] 在线 AI 与离线整图定位统一补提 PP-ShiTuV2 512 维视觉指纹与重复检索',
+    fn() {
+      const vueSrc = readText('web/src/components/BatchRecognizeModal.vue');
+      const applyIdx = vueSrc.indexOf('async function applyVisionItems');
+      const applyBody = vueSrc.slice(applyIdx, applyIdx + 3400);
+      assert(applyBody.includes('extractProductEmbedding(cropBase64)'), 'applyVisionItems 应在安卓端为每件商品补提 PP-ShiTuV2 512 维指纹');
+      assert(applyBody.includes('searchSimilarProduct(embedding'), 'applyVisionItems 应使用 512 维指纹检索已入库商品');
+      assert(applyBody.includes('embedding,') && applyBody.includes('visualMatch,'), 'applyVisionItems 映射结果应包含 embedding 与 visualMatch');
     },
   },
 ];
