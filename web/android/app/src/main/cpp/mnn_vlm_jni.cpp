@@ -90,9 +90,9 @@ Java_fun_dongxiu_store_LocalVlmEngine_nativeLoadModel(
         cfg << "\"thread_num\":" << threads << ","
             << "\"precision\":\"low\","
             << "\"memory\":\"low\","
-            << "\"temperature\":0.1,"
-            << "\"topP\":0.8,"
-            << "\"topK\":20,"
+            << "\"sampler_type\":\"greedy\","
+            << "\"temperature\":0.0,"
+            << "\"topK\":1,"
             << "\"penalty\":1.05,"
             << "\"max_new_tokens\":2048,";
         if (disableThinking) {

@@ -258,10 +258,25 @@
                 </div>
               </div>
 
-              <!-- 重复提醒 / 条码 / 规格 -->
-              <div v-if="item.duplicate || item.barcode || item.attrs?.length" class="batch-item-meta">
+              <!-- 重复提醒 / 同单品多包装特征合并 / 条码 / 规格 -->
+              <div v-if="item.duplicate || item.mergedVariantIndexes?.length || item.barcode || item.attrs?.length" class="batch-item-meta">
+                <span v-if="item.mergedVariantIndexes?.length" class="batch-meta-pill" style="background:#dcfce7;color:#15803d;border-color:#86efac;">
+                  ✨ 已合并 #{{ item.mergedVariantIndexes.join('、#') }} 包装特征（同一单品）
+                </span>
                 <span v-if="item.duplicate" class="batch-dup-tag">
-                  ⚠️ 店内已有（{{ item.duplicate.reason }}：{{ item.duplicate.goods.name }}）
+                  ⚠️ {{ item.duplicate.mergedIntoIndex ? `${item.duplicate.reason}：${item.duplicate.goods.name}` : `店内已有（${item.duplicate.reason}：${item.duplicate.goods.name}）` }}
+                </span>
+                <button
+                  v-if="item.duplicate && !item.duplicate.mergedIntoIndex && !item.featureAppended"
+                  type="button"
+                  class="btn-sm"
+                  style="padding:2px 8px;font-size:11px;border-color:#10b981;color:#047857;"
+                  @click.stop="appendVariantFeatureToExisting(item)"
+                >
+                  ＋保留新包装特征
+                </button>
+                <span v-if="item.featureAppended" class="batch-meta-pill" style="background:#dcfce7;color:#15803d;">
+                  ✓ 新包装特征已追加
                 </span>
                 <span v-if="item.barcode" class="batch-meta-pill">条码 {{ item.barcode }}</span>
                 <span v-for="(a, ai) in item.attrs" :key="ai" class="batch-meta-pill">
@@ -451,6 +466,8 @@ import {
   analyzeCropWithLocalOcrAndEmbedding,
   fuseVlmItemWithOcr,
   selectSuspectItemsForVlmRecheck,
+  sanitizeOcrForPrompt,
+  mergeSameSkuVariants,
   identifySingleItemWithLocalVlm,
   analyzeWholeImageWithLocalVlm,
   refineBatchPerItemWithLocalVlm,
@@ -1146,6 +1163,7 @@ async function applyVisionItems(data, prevLocalItems = []) {
       items: fuseLogs.slice(0, 15),
     });
   }
+  mergeSameSkuVariants(mapped, store.goodsList);
   items.value = mapped;
   activeIndex.value = mapped[0]?.index || 0;
   flushSaveDraft();
@@ -1194,11 +1212,12 @@ async function runLocalVlmWholeImageAnalysis(explicitModelId = '', inheritedRunI
       const count = await applyVisionItems(wholeRes, prevLocalItems);
       if (runId !== activeRunId) return 0;
 
-      // 针对疑难小图（OCR 与整图 VLM 冲突 / 同名小框 / 极小弱 OCR 框）自动追加最多 2 件单品 392px 高清特写复核
+      // 针对疑难小图（OCR 与整图 VLM 冲突 / 同名小框 / 极小弱 OCR 框）自动追加最多 2 件单品 384px 高清特写复核
       const suspects = selectSuspectItemsForVlmRecheck(items.value, 2);
       let recheckFixed = 0;
       let recheckMs = 0;
       const recheckLogs = [];
+      const verifiedSiblings = [];
       if (suspects.length > 0 && photoPreview.value) {
         for (let sIdx = 0; sIdx < suspects.length; sIdx++) {
           if (runId !== activeRunId) return 0;
@@ -1210,6 +1229,20 @@ async function runLocalVlmWholeImageAnalysis(explicitModelId = '', inheritedRunI
           recognizingText.value = stepMsg;
           const beforeName = targetItem.name;
           const beforeCat = targetItem.category || targetItem.suggestedCategory || '';
+
+          // 查找同排相邻且同尺寸的已确认同源商品（例如同被整图猜为「蒙牛酸酸乳」的两瓶益达）作为防瞎猜参考
+          const matchedSibling = verifiedSiblings.find((sib) => {
+            if (!sib.box || !targetItem.box) return false;
+            const sameRaw = sib.rawVlmName && targetItem.rawVlmName && sib.rawVlmName === targetItem.rawVlmName;
+            const sameRow = Math.abs(sib.box.y - targetItem.box.y) < 0.08 && Math.abs(sib.box.h - targetItem.box.h) < 0.08;
+            const hGap = Math.min(
+              Math.abs(targetItem.box.x - (sib.box.x + sib.box.w)),
+              Math.abs(sib.box.x - (targetItem.box.x + targetItem.box.w))
+            );
+            return sameRaw && sameRow && hGap < 0.14;
+          });
+          const siblingHint = matchedSibling?.name || '';
+
           const recheckCrop = await cropImageByBox(photoPreview.value, targetItem.box, 0.08, 640, false);
           if (runId !== activeRunId) return 0;
           const singleRes = await identifySingleItemWithLocalVlm(
@@ -1218,7 +1251,8 @@ async function runLocalVlmWholeImageAnalysis(explicitModelId = '', inheritedRunI
             targetItem.barcode || '',
             store.categories,
             targetModel,
-            392
+            384,
+            siblingHint
           );
           if (runId !== activeRunId) return 0;
           recheckMs += Number(singleRes?.elapsedMs || 0);
@@ -1232,8 +1266,18 @@ async function runLocalVlmWholeImageAnalysis(explicitModelId = '', inheritedRunI
               Array.isArray(targetItem.ocrLines) ? targetItem.ocrLines : [],
               store.categories
             );
-            const nextName = refused.name || singleRes.name;
+            let nextName = refused.name || singleRes.name;
             const nextRawCat = refused.category || singleRes.cat || beforeCat;
+            // 反幻觉兜底：若 OCR 无有效文字、模型只吐出 <=2 字无依据词（如「达咩」），且同排相邻同尺寸已确认同品类单品，则直接归入该单品并保留其外观特征
+            const cleanOcrHint = sanitizeOcrForPrompt(targetItem.ocrText || '');
+            if (
+              siblingHint &&
+              nextName.replace(/\s+/g, '').length <= 2 &&
+              !cleanOcrHint &&
+              (!matchedSibling.cat || matchedSibling.cat === nextRawCat)
+            ) {
+              nextName = siblingHint;
+            }
             const nextMatchedCat = store.categories.find((c) => c === nextRawCat) || '';
             const nextSuggestedCat = nextMatchedCat ? '' : nextRawCat;
             const mergedCands = [
@@ -1251,6 +1295,14 @@ async function runLocalVlmWholeImageAnalysis(explicitModelId = '', inheritedRunI
             targetItem.ocrContradiction = false;
             afterName = nextName;
             afterCat = nextRawCat;
+            if (afterName.replace(/\s+/g, '').length >= 3) {
+              verifiedSiblings.push({
+                name: afterName,
+                cat: afterCat,
+                rawVlmName: targetItem.rawVlmName,
+                box: targetItem.box,
+              });
+            }
             if (afterName !== beforeName || afterCat !== beforeCat) {
               recheckFixed++;
             }
@@ -1258,6 +1310,7 @@ async function runLocalVlmWholeImageAnalysis(explicitModelId = '', inheritedRunI
           recheckLogs.push({
             i: targetItem.index,
             reasons,
+            siblingHint,
             beforeName,
             afterName,
             beforeCat,
@@ -1267,34 +1320,11 @@ async function runLocalVlmWholeImageAnalysis(explicitModelId = '', inheritedRunI
           });
         }
 
-        // 复核完成后重算同图/店库去重与默认勾选状态
-        const seenAfter = new Map();
-        for (const it of items.value) {
-          const normName = String(it.name || '').toLowerCase().replace(/\s+/g, '');
-          let dup = null;
-          if (normName.length >= 2) {
-            const inStore = store.goodsList.find(
-              (g) => String(g.name || '').toLowerCase().replace(/\s+/g, '') === normName
-            );
-            if (inStore) {
-              dup = { reason: '同品名', goods: inStore };
-            } else if (it.visualMatch && it.visualMatch.name) {
-              dup = {
-                reason: `指纹命中 ${Math.round(it.visualMatch.score * 100)}%`,
-                goods: { name: it.visualMatch.name, price: it.visualMatch.price },
-              };
-            } else if (seenAfter.has(normName)) {
-              dup = { reason: '同图重复', goods: { name: `#${seenAfter.get(normName)}` } };
-            } else {
-              seenAfter.set(normName, it.index);
-            }
-          }
-          it.duplicate = dup;
-          it.selected = !dup && Boolean(it.name);
-        }
+        // 复核完成后按「同品牌不同颜色/口味包装视为同一单品并保留全部视觉特征」重算合并与勾选状态
+        mergeSameSkuVariants(items.value, store.goodsList);
         recordDebugEvent('vision.vlm.recheck', `疑难小图特写复核完成：复核 ${recheckLogs.length} 件，纠偏 ${recheckFixed} 件`, {
           modelId: targetModel,
-          maxSide: 392,
+          maxSide: 384,
           elapsedMs: recheckMs,
           items: recheckLogs,
         });
@@ -1737,6 +1767,13 @@ async function saveSelectedItems() {
           const coverVec = await extractProductEmbedding(it.cropBase64);
           if (coverVec) vectors.push(coverVec);
         }
+        if (Array.isArray(it.mergedEmbeddings)) {
+          for (const mVec of it.mergedEmbeddings) {
+            if (Array.isArray(mVec) && mVec.length >= 64) {
+              vectors.push(mVec);
+            }
+          }
+        }
         if (Array.isArray(it.sampleBase64List)) {
           for (const sampleImg of it.sampleBase64List) {
             if (!sampleImg) continue;
@@ -1768,6 +1805,36 @@ async function saveSelectedItems() {
     showToast('批量入库失败：' + (err?.message || '未知错误'), 'error');
   } finally {
     saving.value = false;
+  }
+}
+
+async function appendVariantFeatureToExisting(item) {
+  if (!item || !item.duplicate || item.duplicate.mergedIntoIndex) return;
+  try {
+    let vec = Array.isArray(item.embedding) && item.embedding.length >= 64 ? item.embedding : null;
+    if (!vec && item.cropBase64 && isLocalVisionSupported()) {
+      vec = await extractProductEmbedding(item.cropBase64);
+    }
+    if (!vec) {
+      showToast('未提取到新包装视觉特征，请重拍清晰正面', 'error');
+      return;
+    }
+    const target = item.duplicate.goods || {};
+    await upsertProductVectors(
+      store.currentStoreId || '',
+      {
+        id: target.id || '',
+        name: String(target.name || item.name || '').trim(),
+        category: String(target.category || item.category || '').trim(),
+        code: String(target.code || item.barcode || '').trim(),
+        price: Number(target.price) || 0,
+      },
+      [vec]
+    );
+    item.featureAppended = true;
+    showToast(`已将新包装视觉特征追加到「${target.name || item.name}」（售价不变）`, 'success', 2800);
+  } catch (err) {
+    showToast(`追加包装特征失败：${err?.message || '未知错误'}`, 'error');
   }
 }
 </script>

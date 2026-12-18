@@ -210,8 +210,8 @@ const tests = [
       const m = pluginSrc.match(/getFloat\("confThreshold",\s*([0-9.]+)f\)/);
       assert(m && parseFloat(m[1]) <= 0.22, 'SKU-110K confThreshold 应 <= 0.22 防漏检');
 
-      assert(readText('web/android/app/build.gradle').includes('versionName "2.3.11"'), 'Gradle 版本号应为 2.3.11');
-      assert(readText('scripts/pack-ota.js').includes("'2.3.11'"), 'OTA 脚本版本号应为 2.3.11');
+      assert(readText('web/android/app/build.gradle').includes('versionName "2.3.12"'), 'Gradle 版本号应为 2.3.12');
+      assert(readText('scripts/pack-ota.js').includes("'2.3.12'"), 'OTA 脚本版本号应为 2.3.12');
     },
   },
   {
@@ -402,10 +402,10 @@ const tests = [
     },
   },
   {
-    name: '26. [v2.3.9] 离线整图分辨率采用 28 倍数（560/504px）防 187s 卡顿与重复塌缩，且按空间 IoU 去重不误删异位商品',
+    name: '26. [v2.3.12] 离线整图分辨率采用 Qwen3-VL/3.5 官方 32 倍数（576/512px）与 384px 单品特写，按空间 IoU 去重不误删异位商品',
     fn() {
       const lvSrc = readText('web/src/utils/localVision.js');
-      assert(lvSrc.includes("modelId === 'qwen3.5-9b' || modelId === 'qwen3-vl-8b' ? 560 : 504"), '9B/8B 整图分辨率应为 560px（28 的整数倍）');
+      assert(lvSrc.includes("modelId === 'qwen3.5-9b' || modelId === 'qwen3-vl-8b' ? 576 : 512"), '9B/8B 整图分辨率应为 576px（32 的整数倍）');
       assert(lvSrc.includes('maxTokens: 380'), '整图 maxTokens 应精简为 380 防重复生成');
       assert(lvSrc.includes('computeBoxIoU(box, kept.box) > 0.45'), '整图去重必须按空间 IoU > 0.45，不得按品名误删非重叠真实商品');
     },
@@ -509,7 +509,7 @@ const tests = [
     fn() {
       const lvSrc = readText('web/src/utils/localVision.js');
       const selStart = lvSrc.indexOf('export function selectSuspectItemsForVlmRecheck');
-      const selEnd = lvSrc.indexOf('/**\n * 离线多模态大模型「整图一步定位', selStart);
+      const selEnd = lvSrc.indexOf('/**\n * 过滤掉低质量乱码 OCR', selStart);
       assert(selStart >= 0 && selEnd > selStart, '未找到 selectSuspectItemsForVlmRecheck');
       const selectSuspect = new Function(
         lvSrc.slice(selStart, selEnd).replace('export function ', 'function ') +
@@ -549,6 +549,65 @@ const tests = [
 
       const vueSrc = readText('web/src/components/BatchRecognizeModal.vue');
       assert(vueSrc.includes('captureDebugResultShot({'), 'BatchRecognizeModal.vue 应在识图与复核完成后自动调用 captureDebugResultShot');
+    },
+  },
+  {
+    name: '32. [v2.3.12] 同品牌不同颜色/口味包装自动合并为同一单品并保留全部 512 维特征（含新包装追加入口）',
+    fn() {
+      const lvSrc = readText('web/src/utils/localVision.js');
+      const start = lvSrc.indexOf('export function sanitizeOcrForPrompt');
+      const end = lvSrc.indexOf('/**\n * 离线多模态大模型「整图一步定位', start);
+      assert(start >= 0 && end > start, '未找到 sanitizeOcrForPrompt / mergeSameSkuVariants 源码');
+      const mod = new Function(
+        lvSrc
+          .slice(start, end)
+          .replace(/export function /g, 'function ') +
+          '\nreturn { sanitizeOcrForPrompt, normalizeCanonicalSkuName, mergeSameSkuVariants };'
+      )();
+
+      // 1. 过滤低质量乱码 OCR（「金i送V」必须被丢弃，不再污染 VLM 诱发「达咩」幻觉）
+      assert.strictEqual(mod.sanitizeOcrForPrompt('金i送V'), '', '乱码 OCR「金i送V」应被过滤为空');
+      assert.strictEqual(mod.sanitizeOcrForPrompt('i送M'), '', '乱码 OCR「i送M」应被过滤为空');
+      assert.strictEqual(mod.sanitizeOcrForPrompt('新升级 益 无糖口香糖'), '新升级 益 无糖口香糖', '正常中文 OCR 应完整保留');
+
+      // 2. 同品牌不同颜色/口味包装规范化为同一单品 key
+      assert.strictEqual(
+        mod.normalizeCanonicalSkuName('益达无糖口香糖(绿瓶)'),
+        mod.normalizeCanonicalSkuName('益达无糖口香糖（紫瓶）'),
+        '绿瓶与紫瓶应归一为同一单品'
+      );
+
+      // 3. 自动合并 #3(绿瓶) 与 #4(紫瓶) 为同一单品，同时保留两者的样本图与 512 维视觉特征
+      const embGreen = new Array(512).fill(0.1);
+      const embPurple = new Array(512).fill(0.2);
+      const sampleList = [
+        { index: 3, name: '益达无糖口香糖(绿瓶)', cropBase64: 'data:image/jpeg;base64,GREEN', sampleBase64List: [], embedding: embGreen },
+        { index: 4, name: '益达无糖口香糖(紫瓶)', cropBase64: 'data:image/jpeg;base64,PURPLE', sampleBase64List: [], embedding: embPurple },
+      ];
+      mod.mergeSameSkuVariants(sampleList, []);
+      assert.strictEqual(sampleList[0].selected, true, '主单品 #3 应默认勾选');
+      assert.strictEqual(sampleList[1].selected, false, '同单品不同包装 #4 不应重复建档');
+      assert.strictEqual(sampleList[1].duplicate.mergedIntoIndex, 3, '#4 应标注已并入 #3');
+      assert.deepStrictEqual(sampleList[0].mergedVariantIndexes, [4], '#3 应记录合并来源 #4');
+      assert.strictEqual(sampleList[0].mergedEmbeddings.length, 1, '#3 应完整保留 #4 的 512 维特征向量');
+      assert.ok(sampleList[0].sampleBase64List.includes('data:image/jpeg;base64,PURPLE'), '#3 应保留 #4 的 1:1 包装样本图');
+
+      // 4. BatchRecognizeModal.vue 必须入库 mergedEmbeddings 并提供已有商品「＋保留新包装特征」入口
+      const vueSrc = readText('web/src/components/BatchRecognizeModal.vue');
+      assert(vueSrc.includes('it.mergedEmbeddings'), 'submitSelected 必须将 mergedEmbeddings 一并写入视觉指纹库');
+      assert(vueSrc.includes('appendVariantFeatureToExisting'), '应支持为店内已有商品一键追加新包装特征（售价不变）');
+    },
+  },
+  {
+    name: '33. [v2.3.12] MNN 原生层切换确定性 Greedy 解码（temperature=0.0, topK=1）+ 相邻同尺寸防幻觉兜底回归',
+    fn() {
+      const cppSrc = readText('web/android/app/src/main/cpp/mnn_vlm_jni.cpp');
+      assert(cppSrc.includes('\\"sampler_type\\":\\"greedy\\"'), 'mnn_vlm_jni.cpp 应启用 greedy 解码防随机采样幻觉');
+      assert(cppSrc.includes('\\"temperature\\":0.0'), 'mnn_vlm_jni.cpp temperature 应设为 0.0');
+      assert(cppSrc.includes('\\"topK\\":1'), 'mnn_vlm_jni.cpp topK 应设为 1');
+
+      const vueSrc = readText('web/src/components/BatchRecognizeModal.vue');
+      assert(vueSrc.includes('siblingHint'), '特写复核应传入同排相邻同尺寸已确认单品参考 siblingHint');
     },
   },
 ];

@@ -1407,6 +1407,97 @@ export function selectSuspectItemsForVlmRecheck(mappedItems = [], maxRecheck = 2
 }
 
 /**
+ * 过滤掉低质量乱码 OCR（如「金i送V」），防止把噪点喂给 VLM 诱发幻觉（如把「送」猜成「达咩」）。
+ */
+export function sanitizeOcrForPrompt(ocrText = '') {
+  const raw = String(ocrText || '').replace(/[\r\n]+/g, ' ').trim();
+  if (!raw) return '';
+  const zhChars = (raw.match(/[\u4e00-\u9fa5]/g) || []).length;
+  const enWords = (raw.match(/[A-Za-z]{3,}/g) || []).length;
+  // 少于 2 个有效中文且无 3 字母以上英文词，基本是反光/倾斜噪点，宁可传空不误导 VLM
+  if (zhChars < 2 && enWords === 0) return '';
+  // 若中文仅 2 字但夹杂大量单字母碎片（如 金i送V），同样视为噪点丢弃
+  if (zhChars <= 2 && raw.length <= 6 && /[A-Za-z]/.test(raw)) return '';
+  return raw.slice(0, 96);
+}
+
+/**
+ * 规范化单品基础品名（用于同品牌不同颜色/口味包装自动合并为同一单品）：
+ * 去掉末尾颜色/口味括号后缀（如「(绿瓶)」「（蓝莓味）」）并压缩空白。
+ */
+export function normalizeCanonicalSkuName(name = '') {
+  return String(name || '')
+    .trim()
+    .replace(/[（(][^（）()]{1,10}(?:瓶|袋|盒|罐|装|味|款|色|版)[）)]$/g, '')
+    .replace(/\s+/g, '')
+    .toLowerCase();
+}
+
+/**
+ * 同品牌不同颜色/口味/新旧包装合并为同一单品，同时完整保留全部包装的 1:1 样本图与 512 维 PP-ShiTuV2 视觉特征：
+ * - 同图同名（或规范基础名相同）商品：主项保留 selected=true，吸收其余项的 cropBase64 到 sampleBase64List、
+ *   吸收其余项的 512 维 embedding 到 mergedEmbeddings；从项标为「同单品不同包装已合并（保留特征）」并取消勾选。
+ * - 店内已有同品名/指纹命中商品：标为 duplicate，保留其新包装 embedding 供一键追加特征。
+ */
+export function mergeSameSkuVariants(mappedItems = [], storeGoodsList = []) {
+  if (!Array.isArray(mappedItems) || mappedItems.length === 0) return [];
+  const primaryByKey = new Map();
+
+  // 先重置合并态，避免二次重算（如特写复核后）残留旧合并记录
+  for (const it of mappedItems) {
+    it.mergedVariantIndexes = [];
+    it.mergedEmbeddings = [];
+    if (Array.isArray(it.manualSampleBase64List)) {
+      it.sampleBase64List = [...it.manualSampleBase64List];
+    } else {
+      it.sampleBase64List = Array.isArray(it.sampleBase64List) ? [...it.sampleBase64List] : [];
+    }
+  }
+
+  for (const it of mappedItems) {
+    const skuKey = normalizeCanonicalSkuName(it.name);
+    let duplicate = null;
+    if (skuKey.length >= 2) {
+      const inStore = (storeGoodsList || []).find(
+        (g) => normalizeCanonicalSkuName(g.name) === skuKey
+      );
+      if (inStore) {
+        duplicate = { reason: '同品名', goods: inStore };
+      } else if (it.visualMatch && it.visualMatch.name) {
+        duplicate = {
+          reason: `指纹命中 ${Math.round(it.visualMatch.score * 100)}%`,
+          goods: {
+            id: it.visualMatch.id || '',
+            name: it.visualMatch.name,
+            price: it.visualMatch.price,
+            category: it.visualMatch.category || '',
+          },
+        };
+      } else if (primaryByKey.has(skuKey)) {
+        const primary = primaryByKey.get(skuKey);
+        if (it.cropBase64 && !primary.sampleBase64List.includes(it.cropBase64) && primary.sampleBase64List.length < 4) {
+          primary.sampleBase64List.push(it.cropBase64);
+        }
+        if (Array.isArray(it.embedding) && it.embedding.length >= 64) {
+          primary.mergedEmbeddings.push(it.embedding);
+        }
+        primary.mergedVariantIndexes.push(it.index);
+        duplicate = {
+          reason: '同单品不同包装已合并（保留特征）',
+          goods: { name: `#${primary.index}` },
+          mergedIntoIndex: primary.index,
+        };
+      } else {
+        primaryByKey.set(skuKey, it);
+      }
+    }
+    it.duplicate = duplicate;
+    it.selected = !duplicate && Boolean(it.name);
+  }
+  return mappedItems;
+}
+
+/**
  * 离线多模态大模型「整图一步定位 + 识名 + 分类」：
  * 直接发挥 Qwen3.5-9B / Qwen3-VL 原生视觉定位能力（bbox_2d 0~1000），
  * 1 次推理同时完成全部商品定位与命名，彻底解决 SKU-110K 对近景/桌面大件商品漏检及误框键盘按键问题。
@@ -1429,12 +1520,12 @@ export async function analyzeWholeImageWithLocalVlm(
 
   const prompt = `找出照片中所有待售零售商品（忽略电脑、键盘、按键、鼠标、桌面、人手）。
 每件商品输出中文商品名 name、分类 cat、0~1000 边界框 bbox_2d:[xmin,ymin,xmax,ymax]。${catHint}
-不同商品必须各自准确命名，最多12件。只输出单行 JSON：
+规则：1. 严禁凭瓶身颜色瞎猜未见品牌，看不清品牌时只写通用商品类型（如无糖口香糖、瓶装饮料），不要编造品牌名；2. 同品牌不同颜色/口味包装统一用同一基础品名；3. 最多12件。只输出单行 JSON：
 {"scene":"场景","items":[{"name":"商品名","cat":"分类","bbox_2d":[x1,y1,x2,y2]}]}`;
 
   const t0 = Date.now();
-  // 560 / 504 为 28 的整数倍，兼顾定位精度与端侧 9B/8B 推理速度（避免 728px 触发内存带宽抖动与重复塌缩）
-  const maxSide = modelId === 'qwen3.5-9b' || modelId === 'qwen3-vl-8b' ? 560 : 504;
+  // 576 / 512 为 Qwen3-VL / Qwen3.5 官方 32px 视觉网格的整数倍，消除非整数缩放模糊并保持快速推理
+  const maxSide = modelId === 'qwen3.5-9b' || modelId === 'qwen3-vl-8b' ? 576 : 512;
   let rawRes;
   try {
     rawRes = await LocalVision.analyzeImageWithVlm({
@@ -1522,23 +1613,28 @@ export async function identifySingleItemWithLocalVlm(
   barcode = '',
   existingCategories = [],
   modelId = 'qwen3-vl-4b',
-  maxSide = 392
+  maxSide = 384,
+  siblingHint = ''
 ) {
   if (!Capacitor.isNativePlatform()) {
     throw new Error('离线视觉大模型仅在安卓客户端可用');
   }
-  const cleanOcr = String(ocrText || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 96);
+  const cleanOcr = sanitizeOcrForPrompt(ocrText);
   const bcHint = barcode ? `，条码：${barcode}` : '';
+  const sibLine = siblingHint
+    ? `\n参考：同排相邻同尺寸商品已确认为「${siblingHint}」，若包装造型属同品牌同系列不同颜色/口味，请直接输出同一基础品名「${siblingHint}」（不要拆分成不同单品）。`
+    : '';
   const catHint = existingCategories.length > 0
     ? `优先分类：[${existingCategories.slice(0, 24).join('、')}]，不匹配给2-4字零售分类。`
     : '分类给2-4字常见零售分类（如饮料、零食、日化、烟酒、粮油调味、方便速食）。';
 
-  const prompt = `你是零售商品建档审核专家。这是裁剪出的单件商品特写，辅助 OCR 文字：「${cleanOcr || '无文字'}」${bcHint}。
+  const prompt = `你是零售商品建档审核专家。这是裁剪出的单件商品特写，辅助 OCR 文字：「${cleanOcr || '无清晰文字'}」${bcHint}。${sibLine}
 ${catHint}
 规则：
 1. 若画面不是实体零售商品（如电脑、显示器、键盘、鼠标、桌面、饭碗、人手、空背景），返回 {"ok":false}。
 2. 辅助 OCR 常有错别字、形近字或漏字，必须以图片中商品包装上的实际印刷文字与外观为准，严禁盲抄不通顺的 OCR 错字。
-3. 给出规范中文商品名 name（品牌+品名+可见口味或包装色区分，严禁编造包装上没有的品牌）、分类 cat、规格 spec（如56克/500ml，看不清留空）。
+3. 严禁瞎猜或编造包装上不存在的品牌与生僻词；若确实看不清品牌，只写通用商品品类（如无糖口香糖、瓶装饮料），不要编造奇怪的 2 字词。
+4. 同品牌不同颜色/口味包装统一视为同一单品，输出基础中文商品名 name（不加绿瓶/紫瓶等后缀）、分类 cat、规格 spec（如56克/500ml，看不清留空）。
 只输出一行严格 JSON，不要解释：
 {"ok":true,"name":"商品名","cat":"分类","spec":""}`;
 
