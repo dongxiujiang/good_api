@@ -130,12 +130,34 @@ async function main() {
     assert.strictEqual(gThumbBig.data.debugThumbnail, undefined, 'Oversized debugThumbnail (>240KB) must be dropped');
     console.log('[PASS] 5. debugThumbnail whitelist (<=240KB) & oversized drop verified');
 
-    // 6. DELETE 清除后 GET 返回 null
+    // 6. 顶层 debugResultShot 白名单保留（<=360KB），超大结果长图自动丢弃
+    const validShot = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/';
+    const uShotOk = await fetch(`${base}/api/debug/session`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ sessionId: 'dbg_shot_ok', debugResultShot: validShot, events: [] }),
+    });
+    assert.strictEqual(uShotOk.status, 200);
+    const gShotOk = await (await fetch(`${base}/api/debug/session`, { headers: hdr })).json();
+    assert.strictEqual(gShotOk.data.debugResultShot, validShot, 'Valid debugResultShot must be preserved');
+
+    const hugeShot = 'data:image/jpeg;base64,' + 'B'.repeat(380 * 1024);
+    const uShotBig = await fetch(`${base}/api/debug/session`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ sessionId: 'dbg_shot_big', debugResultShot: hugeShot, events: [] }),
+    });
+    assert.strictEqual(uShotBig.status, 200);
+    const gShotBig = await (await fetch(`${base}/api/debug/session`, { headers: hdr })).json();
+    assert.strictEqual(gShotBig.data.debugResultShot, undefined, 'Oversized debugResultShot (>360KB) must be dropped');
+    console.log('[PASS] 6. debugResultShot whitelist (<=360KB) & oversized drop verified');
+
+    // 7. DELETE 清除后 GET 返回 null
     const d1 = await fetch(`${base}/api/debug/session`, { method: 'DELETE', headers: hdr });
     assert.strictEqual(d1.status, 200);
     const g3 = await (await fetch(`${base}/api/debug/session`, { headers: hdr })).json();
     assert.strictEqual(g3.data, null);
-    console.log('[PASS] 6. DELETE cleared debug session cleanly');
+    console.log('[PASS] 7. DELETE cleared debug session cleanly');
   } finally {
     if (srv) srv.kill();
     if (hadSess) fs.writeFileSync(sessFile, origSess);

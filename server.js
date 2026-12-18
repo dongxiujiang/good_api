@@ -1551,6 +1551,16 @@ app.post('/api/debug/session', requireAuth, (req, res) => {
     } else if (sanitized && typeof sanitized === 'object') {
       delete sanitized.debugThumbnail;
     }
+    // 仅允许顶层 debugResultShot 保存 1 张调试模式自动截取的「识图结果带框长图」（<= 360KB JPEG/WebP），下次上传自动覆盖清除
+    if (
+      typeof body.debugResultShot === 'string' &&
+      /^data:image\/(?:jpeg|jpg|webp|png);base64,[A-Za-z0-9+/=]+$/.test(body.debugResultShot) &&
+      body.debugResultShot.length <= 360 * 1024
+    ) {
+      sanitized.debugResultShot = body.debugResultShot;
+    } else if (sanitized && typeof sanitized === 'object') {
+      delete sanitized.debugResultShot;
+    }
     const receivedAt = new Date().toISOString();
     const record = {
       ...sanitized,

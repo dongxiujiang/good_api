@@ -210,8 +210,8 @@ const tests = [
       const m = pluginSrc.match(/getFloat\("confThreshold",\s*([0-9.]+)f\)/);
       assert(m && parseFloat(m[1]) <= 0.22, 'SKU-110K confThreshold 应 <= 0.22 防漏检');
 
-      assert(readText('web/android/app/build.gradle').includes('versionName "2.3.10"'), 'Gradle 版本号应为 2.3.10');
-      assert(readText('scripts/pack-ota.js').includes("'2.3.10'"), 'OTA 脚本版本号应为 2.3.10');
+      assert(readText('web/android/app/build.gradle').includes('versionName "2.3.11"'), 'Gradle 版本号应为 2.3.11');
+      assert(readText('scripts/pack-ota.js').includes("'2.3.11'"), 'OTA 脚本版本号应为 2.3.11');
     },
   },
   {
@@ -533,6 +533,22 @@ const tests = [
       const vueSrc = readText('web/src/components/BatchRecognizeModal.vue');
       assert(vueSrc.includes('selectSuspectItemsForVlmRecheck(items.value, 2)'), 'BatchRecognizeModal.vue 应在整图识别后调用 selectSuspectItemsForVlmRecheck');
       assert(vueSrc.includes("recordDebugEvent('vision.vlm.recheck'"), 'BatchRecognizeModal.vue 应上报 vision.vlm.recheck 复核埋点');
+    },
+  },
+  {
+    name: '31. [v2.3.11] 调试模式自动截取「识图结果带框长图」（captureDebugResultShot + 服务端 debugResultShot <= 360KB 白名单）',
+    fn() {
+      const recSrc = readText('web/src/utils/debugRecorder.js');
+      assert(recSrc.includes('export async function captureDebugResultShot('), 'debugRecorder.js 应导出 captureDebugResultShot');
+      assert(recSrc.includes('currentSession.debugResultShot = shot'), '应将自动截取的结果长图保存到 currentSession.debugResultShot');
+      assert(recSrc.includes("recordDebugEvent('debug.screenshot'"), '自动截屏后应记录 debug.screenshot 埋点');
+
+      const srvSrc = readText('server.js');
+      assert(srvSrc.includes('sanitized.debugResultShot = body.debugResultShot'), 'server.js 应支持顶层 debugResultShot 白名单');
+      assert(srvSrc.includes('360 * 1024'), 'server.js 应对 debugResultShot 限制 <= 360KB');
+
+      const vueSrc = readText('web/src/components/BatchRecognizeModal.vue');
+      assert(vueSrc.includes('captureDebugResultShot({'), 'BatchRecognizeModal.vue 应在识图与复核完成后自动调用 captureDebugResultShot');
     },
   },
 ];

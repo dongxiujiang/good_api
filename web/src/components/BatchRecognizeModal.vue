@@ -458,7 +458,7 @@ import {
   formatVlmLabel,
 } from '../utils/localVision.js';
 import { upsertProductVectors, searchSimilarProduct } from '../utils/visualIndex.js';
-import { attachDebugThumbnail, recordDebugEvent } from '../utils/debugRecorder.js';
+import { attachDebugThumbnail, captureDebugResultShot, recordDebugEvent } from '../utils/debugRecorder.js';
 
 const props = defineProps({
   open: { type: Boolean, default: false },
@@ -976,6 +976,13 @@ async function processImageBlob(fileOrBlob) {
       return;
     }
 
+    await captureDebugResultShot({
+      photoDataUrl: photoPreview.value,
+      items: items.value,
+      modelName: '本地极速检测',
+      scene: '',
+    });
+
     const namedCount = res.items.filter((i) => i.name).length;
     if (res.items.length > 0 && namedCount > 0) {
       showToast(`已识别出 ${res.items.length} 件商品（${namedCount} 件已提取品名）`, 'success');
@@ -1142,6 +1149,12 @@ async function applyVisionItems(data, prevLocalItems = []) {
   items.value = mapped;
   activeIndex.value = mapped[0]?.index || 0;
   flushSaveDraft();
+  await captureDebugResultShot({
+    photoDataUrl: photoPreview.value,
+    items: mapped,
+    modelName: aiModelUsed.value,
+    scene: aiScene.value,
+  });
   return mapped.length;
 }
 
@@ -1286,6 +1299,13 @@ async function runLocalVlmWholeImageAnalysis(explicitModelId = '', inheritedRunI
           items: recheckLogs,
         });
         flushSaveDraft();
+        await captureDebugResultShot({
+          photoDataUrl: photoPreview.value,
+          items: items.value,
+          modelName: aiModelUsed.value,
+          scene: aiScene.value,
+          summaryText: `整图+特写复核完成（纠偏 ${recheckFixed} 件，总耗时 ${(((wholeRes.elapsedMs || 0) + recheckMs) / 1000).toFixed(1)}s）`,
+        });
       }
 
       const totalSec = (wholeRes.elapsedMs || 0) + recheckMs;
@@ -1340,6 +1360,12 @@ async function runLocalVlmWholeImageAnalysis(explicitModelId = '', inheritedRunI
         items.value = mapped;
         activeIndex.value = mapped[0]?.index || 0;
         flushSaveDraft();
+        await captureDebugResultShot({
+          photoDataUrl: photoPreview.value,
+          items: mapped,
+          modelName: aiModelUsed.value,
+          scene: aiScene.value,
+        });
         const sec = res.elapsedMs ? `（${(res.elapsedMs / 1000).toFixed(1)}s）` : '';
         const hitTip = res.visualHitCount > 0 ? `，指纹秒认 ${res.visualHitCount} 件` : '';
         showToast(`${res.model} 完成：保留 ${mapped.length} 件商品${hitTip}${sec}`, 'success');

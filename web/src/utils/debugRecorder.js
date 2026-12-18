@@ -364,6 +364,7 @@ export function startDebugSession(meta = {}) {
     initialMeta: sanitizeValue(meta, 0),
     finalMeta: null,
     debugThumbnail: '',
+    debugResultShot: '',
     events: [],
   };
   approxBytes = 0;
@@ -515,4 +516,250 @@ export function discardPendingDebugSession() {
   debugState.pendingSession = false;
   debugState.pendingEventCount = 0;
   debugState.lastError = '';
+}
+
+function loadCanvasImage(src) {
+  return new Promise((resolve) => {
+    if (!src || typeof Image === 'undefined') {
+      resolve(null);
+      return;
+    }
+    const img = new Image();
+    const timer = setTimeout(() => resolve(null), 3500);
+    img.onload = () => {
+      clearTimeout(timer);
+      resolve(img);
+    };
+    img.onerror = () => {
+      clearTimeout(timer);
+      resolve(null);
+    };
+    img.src = src;
+  });
+}
+
+function truncateText(ctx, text, maxWidth) {
+  const s = String(text || '');
+  if (!s) return '';
+  if (ctx.measureText(s).width <= maxWidth) return s;
+  let out = s;
+  while (out.length > 1 && ctx.measureText(`${out}…`).width > maxWidth) {
+    out = out.slice(0, -1);
+  }
+  return `${out}…`;
+}
+
+/**
+ * 调试模式自动截取「识图结果带框长图」：
+ * 用离屏 Canvas 直接绘制：顶部原图 + 所有商品彩色定位框(#1..#N) + 底部全部商品卡片明细
+ * （含 1:1 封面缩略图、品名、分类/建议分类、规格、指纹维度、重复提示与 OCR 原文），
+ * 压缩至 <= 355KB JPEG 存入 currentSession.debugResultShot，关闭调试模式时自动随日志上传。
+ */
+export async function captureDebugResultShot({
+  photoDataUrl = '',
+  items = [],
+  modelName = '',
+  scene = '',
+  summaryText = '',
+} = {}) {
+  if (!debugState.active || !currentSession) return '';
+  if (typeof document === 'undefined' || typeof Image === 'undefined') return '';
+  if (!photoDataUrl && (!Array.isArray(items) || items.length === 0)) return '';
+
+  try {
+    const list = Array.isArray(items) ? items.slice(0, 16) : [];
+    const [photoImg, ...cropImgs] = await Promise.all([
+      loadCanvasImage(photoDataUrl),
+      ...list.map((it) => loadCanvasImage(it?.cropBase64 || '')),
+    ]);
+    if (!currentSession) return '';
+
+    const W = 720;
+    const PAD = 16;
+    const INNER_W = W - PAD * 2;
+    const HEADER_H = 54;
+    let photoDrawW = INNER_W;
+    let photoDrawH = 0;
+    if (photoImg) {
+      const nw = photoImg.naturalWidth || photoImg.width || 1;
+      const nh = photoImg.naturalHeight || photoImg.height || 1;
+      const scale = Math.min(INNER_W / nw, 540 / nh);
+      photoDrawW = Math.max(1, Math.round(nw * scale));
+      photoDrawH = Math.max(1, Math.round(nh * scale));
+    }
+    const SCENE_H = scene ? 34 : 0;
+    const ROW_H = 98;
+    const ROW_GAP = 10;
+    const listH = list.length > 0 ? list.length * ROW_H + Math.max(0, list.length - 1) * ROW_GAP : 44;
+    const totalH = HEADER_H + (photoDrawH > 0 ? PAD + photoDrawH : 0) + (SCENE_H ? 10 + SCENE_H : 0) + PAD + listH + PAD;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = W;
+    canvas.height = Math.min(totalH, 3200);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return '';
+
+    // 背景
+    ctx.fillStyle = '#f3f4f6';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    // 顶部信息栏
+    ctx.fillStyle = '#0f766e';
+    ctx.fillRect(0, 0, W, HEADER_H);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 18px sans-serif';
+    const selCount = list.filter((it) => it?.selected).length;
+    const headerTitle = `调试自动截屏 · ${modelName || '识图结果'}（共 ${items.length} 件，已选 ${selCount} 件）`;
+    ctx.fillText(truncateText(ctx, headerTitle, INNER_W), PAD, 24);
+    ctx.fillStyle = '#ccfbf1';
+    ctx.font = '13px sans-serif';
+    const subLine = summaryText || `截图时间 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`;
+    ctx.fillText(truncateText(ctx, subLine, INNER_W), PAD, 44);
+
+    let y = HEADER_H + PAD;
+
+    // 1. 原图 + 彩色商品定位框与编号标签
+    if (photoImg && photoDrawH > 0) {
+      const photoX = Math.round((W - photoDrawW) / 2);
+      ctx.fillStyle = '#111827';
+      ctx.fillRect(photoX - 2, y - 2, photoDrawW + 4, photoDrawH + 4);
+      ctx.drawImage(photoImg, photoX, y, photoDrawW, photoDrawH);
+
+      for (let i = 0; i < list.length; i++) {
+        const it = list[i];
+        const b = it?.box;
+        if (!b || !(b.w > 0) || !(b.h > 0)) continue;
+        const bx = photoX + Math.round(b.x * photoDrawW);
+        const by = y + Math.round(b.y * photoDrawH);
+        const bw = Math.max(8, Math.round(b.w * photoDrawW));
+        const bh = Math.max(8, Math.round(b.h * photoDrawH));
+        const strokeColor = it.duplicate ? '#f59e0b' : '#10b981';
+
+        ctx.strokeStyle = strokeColor;
+        ctx.lineWidth = 3;
+        ctx.strokeRect(bx, by, bw, bh);
+
+        const tag = `#${it.index || i + 1}`;
+        ctx.font = 'bold 14px sans-serif';
+        const tw = Math.ceil(ctx.measureText(tag).width) + 10;
+        const th = 20;
+        ctx.fillStyle = strokeColor;
+        ctx.fillRect(bx, Math.max(y, by), tw, th);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText(tag, bx + 5, Math.max(y, by) + 15);
+      }
+      y += photoDrawH + 10;
+    }
+
+    // 2. 场景摘要
+    if (SCENE_H > 0) {
+      ctx.fillStyle = '#ecfdf5';
+      ctx.fillRect(PAD, y, INNER_W, SCENE_H);
+      ctx.strokeStyle = '#a7f3d0';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(PAD, y, INNER_W, SCENE_H);
+      ctx.fillStyle = '#065f46';
+      ctx.font = '13px sans-serif';
+      ctx.fillText(truncateText(ctx, `场景：${scene}`, INNER_W - 16), PAD + 8, y + 21);
+      y += SCENE_H + 10;
+    } else {
+      y += 6;
+    }
+
+    // 3. 商品识别结果卡片列表
+    if (list.length === 0) {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(PAD, y, INNER_W, 44);
+      ctx.fillStyle = '#6b7280';
+      ctx.font = '14px sans-serif';
+      ctx.fillText('未检出商品', PAD + 14, y + 27);
+    } else {
+      for (let i = 0; i < list.length; i++) {
+        if (y + ROW_H > canvas.height) break;
+        const it = list[i];
+        const cropImg = cropImgs[i];
+
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(PAD, y, INNER_W, ROW_H);
+        ctx.strokeStyle = it.duplicate ? '#fcd34d' : '#d1fae5';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(PAD, y, INNER_W, ROW_H);
+
+        // 左侧 1:1 缩略图
+        const thumbSize = 76;
+        const tx = PAD + 10;
+        const ty = y + 11;
+        ctx.fillStyle = '#f3f4f6';
+        ctx.fillRect(tx, ty, thumbSize, thumbSize);
+        if (cropImg) {
+          ctx.drawImage(cropImg, tx, ty, thumbSize, thumbSize);
+        }
+        ctx.fillStyle = it.duplicate ? '#f59e0b' : '#10b981';
+        ctx.fillRect(tx, ty, 26, 18);
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 12px sans-serif';
+        ctx.fillText(`#${it.index || i + 1}`, tx + 4, ty + 13);
+
+        // 右侧三行文字
+        const textX = tx + thumbSize + 12;
+        const textMaxW = W - PAD - textX - 10;
+
+        // 行1：勾选状态 + 品名
+        ctx.fillStyle = '#111827';
+        ctx.font = 'bold 17px sans-serif';
+        const mark = it.selected ? '☑' : '☐';
+        ctx.fillText(truncateText(ctx, `${mark} ${it.name || '(未命名)'}`, textMaxW), textX, y + 27);
+
+        // 行2：分类 + 规格 + 指纹维度
+        const catText = it.category
+          ? `分类:${it.category}`
+          : (it.suggestedCategory ? `建议分类:${it.suggestedCategory}` : '未分类');
+        const specText = Array.isArray(it.attrs) && it.attrs.length > 0
+          ? `  规格:${it.attrs.map((a) => a?.value || '').filter(Boolean).join('/')}`
+          : '';
+        const embLen = Array.isArray(it.embedding) ? it.embedding.length : 0;
+        const embText = embLen > 0 ? `  指纹:${embLen}维` : '';
+        ctx.fillStyle = '#0f766e';
+        ctx.font = '13px sans-serif';
+        ctx.fillText(truncateText(ctx, `${catText}${specText}${embText}`, textMaxW), textX, y + 53);
+
+        // 行3：重复告警 或 OCR 原文
+        if (it.duplicate) {
+          ctx.fillStyle = '#dc2626';
+          ctx.font = '13px sans-serif';
+          const dupMsg = `⚠ ${it.duplicate.reason || '重复'}${it.duplicate.goods?.name ? `: ${it.duplicate.goods.name}` : ''}`;
+          ctx.fillText(truncateText(ctx, dupMsg, textMaxW), textX, y + 79);
+        } else {
+          ctx.fillStyle = '#4b5563';
+          ctx.font = '12px sans-serif';
+          const ocrPreview = String(it.ocrText || '').replace(/\s+/g, ' ').trim();
+          ctx.fillText(truncateText(ctx, ocrPreview ? `OCR: ${ocrPreview}` : 'OCR: (无文字)', textMaxW), textX, y + 79);
+        }
+
+        y += ROW_H + ROW_GAP;
+      }
+    }
+
+    let shot = canvas.toDataURL('image/jpeg', 0.78);
+    if (shot.length > 345 * 1024) {
+      shot = canvas.toDataURL('image/jpeg', 0.62);
+    }
+    if (shot.length > 345 * 1024) {
+      shot = canvas.toDataURL('image/jpeg', 0.46);
+    }
+    if (shot.length <= 355 * 1024 && currentSession) {
+      currentSession.debugResultShot = shot;
+      schedulePersistActive();
+      recordDebugEvent('debug.screenshot', `已自动截取识图结果长图（${Math.round(shot.length / 1024)}KB，${list.length} 件）`, {
+        width: canvas.width,
+        height: canvas.height,
+        bytes: shot.length,
+        itemCount: list.length,
+      });
+      return shot;
+    }
+    return '';
+  } catch {
+    return '';
+  }
 }
