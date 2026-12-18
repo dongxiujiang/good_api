@@ -450,6 +450,7 @@ import {
   extractProductEmbedding,
   analyzeCropWithLocalOcrAndEmbedding,
   fuseVlmItemWithOcr,
+  selectSuspectItemsForVlmRecheck,
   identifySingleItemWithLocalVlm,
   analyzeWholeImageWithLocalVlm,
   refineBatchPerItemWithLocalVlm,
@@ -1076,6 +1077,8 @@ async function applyVisionItems(data, prevLocalItems = []) {
       specBefore: rawAttrsBefore.map((s) => s?.value || '').filter(Boolean).join(' '),
       specAfter: fused.attrs.map((s) => s.value).filter(Boolean).join(' '),
       ocrText: ocrFullText.replace(/\s+/g, ' ').trim().slice(0, 96),
+      ocrContradiction: Boolean(fused.ocrContradiction),
+      rescuedByOcr: Boolean(fused.rescuedByOcr),
       embDim: embedding.length,
     });
 
@@ -1113,6 +1116,9 @@ async function applyVisionItems(data, prevLocalItems = []) {
       embedding,
       visualMatch,
       name,
+      rawVlmName: origName,
+      ocrContradiction: Boolean(fused.ocrContradiction),
+      ocrLines,
       candidates: fused.candidates.length ? fused.candidates : [name],
       category: matchedCat,
       suggestedCategory: suggestedCat,
@@ -1174,8 +1180,118 @@ async function runLocalVlmWholeImageAnalysis(explicitModelId = '', inheritedRunI
     if (wholeRes.applied && wholeRes.items.length > 0) {
       const count = await applyVisionItems(wholeRes, prevLocalItems);
       if (runId !== activeRunId) return 0;
-      const sec = wholeRes.elapsedMs ? `（${(wholeRes.elapsedMs / 1000).toFixed(1)}s）` : '';
-      showToast(`${wholeRes.model} 完成：识别出 ${count} 件商品并提取视觉指纹${sec}`, 'success');
+
+      // 针对疑难小图（OCR 与整图 VLM 冲突 / 同名小框 / 极小弱 OCR 框）自动追加最多 2 件单品 392px 高清特写复核
+      const suspects = selectSuspectItemsForVlmRecheck(items.value, 2);
+      let recheckFixed = 0;
+      let recheckMs = 0;
+      const recheckLogs = [];
+      if (suspects.length > 0 && photoPreview.value) {
+        for (let sIdx = 0; sIdx < suspects.length; sIdx++) {
+          if (runId !== activeRunId) return 0;
+          const { index: itemIdx, reasons } = suspects[sIdx];
+          const targetItem = items.value[itemIdx];
+          if (!targetItem || !targetItem.box) continue;
+          const stepMsg = `正在对疑难小图 #${targetItem.index} 做高清特写复核（${sIdx + 1}/${suspects.length}）...`;
+          vlmProgressText.value = stepMsg;
+          recognizingText.value = stepMsg;
+          const beforeName = targetItem.name;
+          const beforeCat = targetItem.category || targetItem.suggestedCategory || '';
+          const recheckCrop = await cropImageByBox(photoPreview.value, targetItem.box, 0.08, 640, false);
+          if (runId !== activeRunId) return 0;
+          const singleRes = await identifySingleItemWithLocalVlm(
+            recheckCrop || targetItem.cropBase64,
+            targetItem.ocrText || '',
+            targetItem.barcode || '',
+            store.categories,
+            targetModel,
+            392
+          );
+          if (runId !== activeRunId) return 0;
+          recheckMs += Number(singleRes?.elapsedMs || 0);
+          let afterName = beforeName;
+          let afterCat = beforeCat;
+          if (singleRes?.applied && singleRes.ok && singleRes.name) {
+            const singleSpecs = singleRes.spec ? [{ key: '规格', value: singleRes.spec }] : [];
+            const refused = fuseVlmItemWithOcr(
+              { name: singleRes.name, category: singleRes.cat || beforeCat, attrs: singleSpecs },
+              targetItem.ocrText || '',
+              Array.isArray(targetItem.ocrLines) ? targetItem.ocrLines : [],
+              store.categories
+            );
+            const nextName = refused.name || singleRes.name;
+            const nextRawCat = refused.category || singleRes.cat || beforeCat;
+            const nextMatchedCat = store.categories.find((c) => c === nextRawCat) || '';
+            const nextSuggestedCat = nextMatchedCat ? '' : nextRawCat;
+            const mergedCands = [
+              nextName,
+              ...(refused.candidates || []),
+              ...(targetItem.candidates || []),
+            ].filter((v, idx, arr) => v && arr.indexOf(v) === idx).slice(0, 6);
+
+            targetItem.name = nextName;
+            targetItem.category = nextMatchedCat;
+            targetItem.suggestedCategory = nextSuggestedCat;
+            targetItem.categorySource = nextMatchedCat ? 'ai-exact' : 'ai-suggest';
+            targetItem.attrs = refused.attrs.length > 0 ? refused.attrs : targetItem.attrs;
+            targetItem.candidates = mergedCands;
+            targetItem.ocrContradiction = false;
+            afterName = nextName;
+            afterCat = nextRawCat;
+            if (afterName !== beforeName || afterCat !== beforeCat) {
+              recheckFixed++;
+            }
+          }
+          recheckLogs.push({
+            i: targetItem.index,
+            reasons,
+            beforeName,
+            afterName,
+            beforeCat,
+            afterCat,
+            elapsedMs: Number(singleRes?.elapsedMs || 0),
+            applied: Boolean(singleRes?.applied),
+          });
+        }
+
+        // 复核完成后重算同图/店库去重与默认勾选状态
+        const seenAfter = new Map();
+        for (const it of items.value) {
+          const normName = String(it.name || '').toLowerCase().replace(/\s+/g, '');
+          let dup = null;
+          if (normName.length >= 2) {
+            const inStore = store.goodsList.find(
+              (g) => String(g.name || '').toLowerCase().replace(/\s+/g, '') === normName
+            );
+            if (inStore) {
+              dup = { reason: '同品名', goods: inStore };
+            } else if (it.visualMatch && it.visualMatch.name) {
+              dup = {
+                reason: `指纹命中 ${Math.round(it.visualMatch.score * 100)}%`,
+                goods: { name: it.visualMatch.name, price: it.visualMatch.price },
+              };
+            } else if (seenAfter.has(normName)) {
+              dup = { reason: '同图重复', goods: { name: `#${seenAfter.get(normName)}` } };
+            } else {
+              seenAfter.set(normName, it.index);
+            }
+          }
+          it.duplicate = dup;
+          it.selected = !dup && Boolean(it.name);
+        }
+        recordDebugEvent('vision.vlm.recheck', `疑难小图特写复核完成：复核 ${recheckLogs.length} 件，纠偏 ${recheckFixed} 件`, {
+          modelId: targetModel,
+          maxSide: 392,
+          elapsedMs: recheckMs,
+          items: recheckLogs,
+        });
+        flushSaveDraft();
+      }
+
+      const totalSec = (wholeRes.elapsedMs || 0) + recheckMs;
+      const sec = totalSec ? `（${(totalSec / 1000).toFixed(1)}s）` : '';
+      const fixTip = recheckFixed > 0 ? `，特写纠偏 ${recheckFixed} 件` : '';
+      showToast(`${wholeRes.model} 完成：识别出 ${count} 件商品${fixTip}${sec}`, 'success');
       return count;
     }
 

@@ -1170,7 +1170,9 @@ export function fuseVlmItemWithOcr(item = {}, ocrFullText = '', ocrLines = [], e
 
   const rawOcr = String(ocrFullText || '')
     .replace(/单从茶/g, '单丛茶')
-    .replace(/生廊风味/g, '生椰风味')
+    .replace(/口香馆/g, '口香糖')
+    .replace(/不格器/g, '木糖醇')
+    .replace(/生[廊娜]风味/g, '生椰风味')
     .trim();
   const flatOcr = rawOcr.replace(/\s+/g, '');
 
@@ -1212,22 +1214,36 @@ export function fuseVlmItemWithOcr(item = {}, ocrFullText = '', ocrLines = [], e
     name = '瑞幸咖啡浓缩咖啡液';
   }
 
-  // 3. 高置信度 OCR 品牌纠偏、幻觉短名救援 & 候选词收集
+  // 3. 高置信度 OCR 品牌纠偏、幻觉名救援与图文冲突检测
   const ocrCandidates = [];
   const cleanLines = (Array.isArray(ocrLines) ? ocrLines : [])
     .map((l) => ({
       text: String(typeof l === 'string' ? l : (l?.text || ''))
         .replace(/单从茶/g, '单丛茶')
-        .replace(/生廊风味/g, '生椰风味')
+        .replace(/口香馆/g, '口香糖')
+        .replace(/不格器/g, '木糖醇')
+        .replace(/生[廊娜]风味/g, '生椰风味')
         .trim(),
       conf: Number(typeof l === 'object' ? (l?.confidence ?? 0.9) : 0.9),
     }))
     .filter((l) => l.text.length >= 2 && l.text.length <= 14 && !NOISE_PATTERNS.some((p) => p.test(l.text)));
 
-  // 3a. 若 VLM 输出了极短且完全未出现在 OCR 中的幻觉重复名（如连续 3 个框都叫「茶里」），直接用高分辨率 OCR 中的真实品名词救援
-  let rescuedByOcr = false;
+  const ocrZhChars = (flatOcr.match(/[\u4e00-\u9fa5]/g) || []).length;
   const compactName = name.replace(/\s+/g, '');
-  if (compactName.length <= 4 && flatOcr.length >= 6 && !flatOcr.includes(compactName)) {
+  const nameZhChars = compactName.match(/[\u4e00-\u9fa5]/g) || [];
+  let ocrOverlapCount = 0;
+  for (const ch of nameZhChars) {
+    if (flatOcr.includes(ch)) ocrOverlapCount++;
+  }
+
+  // 3a. 跨模态冲突检测与 OCR 救援：
+  // - 情形1：VLM 输出短幻觉名（<=4字，如「茶里」）且整词不在 OCR 中
+  // - 情形2：VLM 输出商品名（>4字，如「蒙牛酸酸乳」）与高清 OCR 零字重合，且 OCR 含明确零售品名词
+  let rescuedByOcr = false;
+  let ocrContradiction = false;
+  const isShortHallucination = compactName.length <= 4 && !flatOcr.includes(compactName);
+  const isLongContradiction = compactName.length > 4 && ocrOverlapCount === 0 && !flatOcr.includes(compactName);
+  if (ocrZhChars >= 4 && (isShortHallucination || isLongContradiction)) {
     const productTerms = [];
     for (const rule of CATEGORY_KEYWORDS) {
       for (const kw of rule.keywords) {
@@ -1236,29 +1252,50 @@ export function fuseVlmItemWithOcr(item = {}, ocrFullText = '', ocrLines = [], e
         }
       }
     }
-    // 补充高置信度纯中文包装大字行（如「凤凰单丛茶」「高山鸭屎香」）
-    const zhLines = cleanLines
-      .filter((l) => l.conf >= 0.85 && /^[\u4e00-\u9fa5]{3,8}$/.test(l.text) && !/^(净含量|花香浓郁|醇爽回甘|原叶|新升级)$/.test(l.text))
-      .map((l) => l.text);
-    const mergedTerms = [];
-    for (const t of [...zhLines, ...productTerms]) {
-      if (!mergedTerms.some((m) => m.includes(t) || t.includes(m))) {
-        mergedTerms.push(t);
+    if (isShortHallucination || productTerms.length > 0) {
+      ocrContradiction = isLongContradiction || productTerms.length > 0;
+      const zhLines = cleanLines
+        .filter((l) => l.conf >= 0.85 && /^[\u4e00-\u9fa5]{3,8}$/.test(l.text) && !/^(净含量|花香浓郁|醇爽回甘|原叶|新升级)$/.test(l.text))
+        .map((l) => l.text);
+      const mergedTerms = [];
+      const sourceOrder = isShortHallucination ? [...zhLines, ...productTerms] : [...productTerms, ...zhLines];
+      for (const t of sourceOrder) {
+        const cleanTerm = t.replace(/含木糖醇$/, '').trim();
+        if (!cleanTerm) continue;
+        if (!mergedTerms.some((m) => m.includes(cleanTerm) || cleanTerm.includes(m))) {
+          mergedTerms.push(cleanTerm);
+        }
+        if (mergedTerms.length >= 2) break;
       }
-      if (mergedTerms.length >= 2) break;
-    }
-    if (mergedTerms.length > 0) {
-      name = mergedTerms.join(' ');
-      rescuedByOcr = true;
+      if (mergedTerms.length > 0) {
+        name = mergedTerms.join(' ');
+        if (name === '口香糖' && flatOcr.includes('无糖口香糖')) {
+          name = '无糖口香糖';
+        }
+        rescuedByOcr = true;
+      }
     }
   }
 
-  const spaceParts = name.split(/\s+/);
-  if (!rescuedByOcr && spaceParts.length >= 2) {
-    const prefix = spaceParts[0];
-    const suffix = spaceParts.slice(1).join(' ');
-    if (/^[\u4e00-\u9fa5]{2,4}$/.test(prefix) && flatOcr.length >= 4 && !flatOcr.includes(prefix)) {
+  // 3b. 无空格/有空格的品牌前缀 OCR 纠偏（如「木东方 凤凰单丛茶」->「嘉木东来 凤凰单丛茶」，「马谛诗枇杷秋梨膏」->「恩济堂 枇杷秋梨膏」）
+  if (!rescuedByOcr && flatOcr.length >= 4) {
+    let prefix = '';
+    let suffix = '';
+    const spaceParts = name.split(/\s+/);
+    if (spaceParts.length >= 2) {
+      prefix = spaceParts[0];
+      suffix = spaceParts.slice(1).join(' ');
+    } else {
+      // 尝试按已知品名核心词切分无空格前缀（如 马谛诗 + 枇杷秋梨膏）
+      const coreMatch = name.match(/^([\u4e00-\u9fa5]{2,4})(枇杷秋梨膏|秋梨膏|凤凰单丛茶|单丛茶|无糖口香糖|口香糖|浓缩咖啡液|咖啡液)$/);
+      if (coreMatch) {
+        prefix = coreMatch[1];
+        suffix = coreMatch[2];
+      }
+    }
+    if (prefix && /^[\u4e00-\u9fa5]{2,4}$/.test(prefix) && !flatOcr.includes(prefix)) {
       let bestBrand = '';
+      // 优先匹配与 VLM 前缀至少 2 字重合的高置信度 OCR 行（如 木东方 <-> 嘉木东来）
       let bestScore = 0;
       for (const line of cleanLines) {
         if (line.conf < 0.85) continue;
@@ -1268,10 +1305,20 @@ export function fuseVlmItemWithOcr(item = {}, ocrFullText = '', ocrLines = [], e
         for (const ch of prefix) {
           if (t.includes(ch)) overlap++;
         }
-        // 至少有 2 个字重合（例如 木东方 <-> 嘉木东来），说明 VLM 整图看糊了同品牌字
         if (overlap >= 2 && overlap > bestScore) {
           bestScore = overlap;
           bestBrand = t;
+        }
+      }
+      // 其次：若前缀完全未在 OCR 出现且无字面重叠（如 马谛诗 vs 恩济堂），取高置信度非品类词的 2-4 字中文品牌行
+      if (!bestBrand) {
+        const genericNonBrandRe = /^(乌龙茶|绿茶|红茶|白茶|黑茶|花茶|茶饮|饮料|零食|饮品|咖啡|原味|无糖|净含量|新升级|浓缩|中国|北京|原叶|特级|精选|配料|成分)$/;
+        for (const line of cleanLines) {
+          if (line.conf < 0.88) continue;
+          const t = line.text.replace(/\s+/g, '');
+          if (!/^[\u4e00-\u9fa5]{2,4}$/.test(t) || suffix.includes(t) || genericNonBrandRe.test(t)) continue;
+          bestBrand = t;
+          break;
         }
       }
       if (bestBrand) {
@@ -1309,7 +1356,54 @@ export function fuseVlmItemWithOcr(item = {}, ocrFullText = '', ocrLines = [], e
     attrs: finalSpecs,
     candidates,
     ocrSpec,
+    ocrContradiction,
+    rescuedByOcr,
   };
+}
+
+/**
+ * 从整图定位结果中筛选「最值得做单品特写复核」的疑难小图（最多 maxRecheck 件，避免拖慢整图）：
+ * 1. VLM 名称与高清 OCR 发生跨模态冲突（如 蒙牛酸酸乳 vs 无糖口香糖）
+ * 2. 多个不重叠小框（w<0.16 且 h<0.34）被整图模型猜成完全相同的名字（典型小瓶误判）
+ * 3. 极小框（w<0.15）且 OCR 几乎没读出中文（<3 字）
+ */
+export function selectSuspectItemsForVlmRecheck(mappedItems = [], maxRecheck = 2) {
+  if (!Array.isArray(mappedItems) || mappedItems.length === 0) return [];
+  const rawNameCounts = new Map();
+  for (const it of mappedItems) {
+    const k = String(it?.rawVlmName || it?.name || '').trim().toLowerCase().replace(/\s+/g, '');
+    if (k) rawNameCounts.set(k, (rawNameCounts.get(k) || 0) + 1);
+  }
+  const scored = [];
+  for (let i = 0; i < mappedItems.length; i++) {
+    const it = mappedItems[i];
+    const box = it?.box || {};
+    const isSmall = Number(box.w || 1) < 0.16 && Number(box.h || 1) < 0.34;
+    const rawKey = String(it?.rawVlmName || it?.name || '').trim().toLowerCase().replace(/\s+/g, '');
+    const isDupSmall = isSmall && rawKey && (rawNameCounts.get(rawKey) || 0) >= 2;
+    const ocrZhLen = (String(it?.ocrText || '').match(/[\u4e00-\u9fa5]/g) || []).length;
+    const isWeakSmall = Number(box.w || 1) < 0.15 && ocrZhLen < 3;
+
+    let priority = 0;
+    const reasons = [];
+    if (it?.ocrContradiction) {
+      priority += 3;
+      reasons.push('ocr-contradiction');
+    }
+    if (isDupSmall) {
+      priority += 2;
+      reasons.push('dup-small-box');
+    }
+    if (isWeakSmall) {
+      priority += 1;
+      reasons.push('weak-ocr-small');
+    }
+    if (priority > 0) {
+      scored.push({ index: i, priority, reasons });
+    }
+  }
+  scored.sort((a, b) => b.priority - a.priority || a.index - b.index);
+  return scored.slice(0, maxRecheck);
 }
 
 /**
@@ -1427,7 +1521,8 @@ export async function identifySingleItemWithLocalVlm(
   ocrText = '',
   barcode = '',
   existingCategories = [],
-  modelId = 'qwen3-vl-4b'
+  modelId = 'qwen3-vl-4b',
+  maxSide = 392
 ) {
   if (!Capacitor.isNativePlatform()) {
     throw new Error('离线视觉大模型仅在安卓客户端可用');
@@ -1443,9 +1538,9 @@ ${catHint}
 规则：
 1. 若画面不是实体零售商品（如电脑、显示器、键盘、鼠标、桌面、饭碗、人手、空背景），返回 {"ok":false}。
 2. 辅助 OCR 常有错别字、形近字或漏字，必须以图片中商品包装上的实际印刷文字与外观为准，严禁盲抄不通顺的 OCR 错字。
-3. 给出规范中文商品名 name（品牌+品名+口味/规格，严禁编造包装上没有的品牌）、分类 cat、规格 spec（如500ml，无则留空）。
+3. 给出规范中文商品名 name（品牌+品名+可见口味或包装色区分，严禁编造包装上没有的品牌）、分类 cat、规格 spec（如56克/500ml，看不清留空）。
 只输出一行严格 JSON，不要解释：
-{"ok":true,"name":"商品名","cat":"分类","spec":"规格"}`;
+{"ok":true,"name":"商品名","cat":"分类","spec":""}`;
 
   const t0 = Date.now();
   let rawRes;
@@ -1455,6 +1550,7 @@ ${catHint}
       modelId,
       prompt,
       maxTokens: 110,
+      maxSide,
     });
   } catch (err) {
     recordDebugEvent('vision.vlm.error', `离线 VLM 单品失败 (${modelId})`, {

@@ -210,8 +210,8 @@ const tests = [
       const m = pluginSrc.match(/getFloat\("confThreshold",\s*([0-9.]+)f\)/);
       assert(m && parseFloat(m[1]) <= 0.22, 'SKU-110K confThreshold 应 <= 0.22 防漏检');
 
-      assert(readText('web/android/app/build.gradle').includes('versionName "2.3.9"'), 'Gradle 版本号应为 2.3.9');
-      assert(readText('scripts/pack-ota.js').includes("'2.3.9'"), 'OTA 脚本版本号应为 2.3.9');
+      assert(readText('web/android/app/build.gradle').includes('versionName "2.3.10"'), 'Gradle 版本号应为 2.3.10');
+      assert(readText('scripts/pack-ota.js').includes("'2.3.10'"), 'OTA 脚本版本号应为 2.3.10');
     },
   },
   {
@@ -351,7 +351,7 @@ const tests = [
       const noiseStart = lvSrc.indexOf('const NOISE_PATTERNS =');
       const catEnd = lvSrc.indexOf('const VISUAL_LABEL_ZH =');
       const fuseStart = lvSrc.indexOf('const VLM_LAZY_CATEGORY_RE =');
-      const fuseEnd = lvSrc.indexOf('/**\n * 离线多模态大模型「整图一步定位', fuseStart);
+      const fuseEnd = lvSrc.indexOf('/**\n * 从整图定位结果中筛选', fuseStart);
       assert(noiseStart > 0 && catEnd > noiseStart && fuseStart > 0 && fuseEnd > fuseStart, '未找到 fuseVlmItemWithOcr 源码片段');
       const code =
         lvSrc.slice(noiseStart, catEnd) +
@@ -426,7 +426,7 @@ const tests = [
       const noiseStart = lvSrc.indexOf('const NOISE_PATTERNS =');
       const catEnd = lvSrc.indexOf('const VISUAL_LABEL_ZH =');
       const fuseStart = lvSrc.indexOf('const VLM_LAZY_CATEGORY_RE =');
-      const fuseEnd = lvSrc.indexOf('/**\n * 离线多模态大模型「整图一步定位', fuseStart);
+      const fuseEnd = lvSrc.indexOf('/**\n * 从整图定位结果中筛选', fuseStart);
       const code =
         lvSrc.slice(noiseStart, catEnd) +
         '\n' +
@@ -458,6 +458,81 @@ const tests = [
         ['饮料', '零食']
       );
       assert.strictEqual(rCoffee.name, '瑞幸咖啡浓缩咖啡液', '应结合 OCR 浓缩+啡液补全为瑞幸咖啡浓缩咖啡液');
+    },
+  },
+  {
+    name: '29. [v2.3.10] 跨模态 OCR 纠偏（无空格错品牌「马谛诗枇杷秋梨膏」->「恩济堂 枇杷秋梨膏」与「蒙牛酸酸乳」+「无糖口香馆含不格器」->「无糖口香糖」）',
+    fn() {
+      const lvSrc = readText('web/src/utils/localVision.js');
+      const noiseStart = lvSrc.indexOf('const NOISE_PATTERNS =');
+      const catEnd = lvSrc.indexOf('const VISUAL_LABEL_ZH =');
+      const fuseStart = lvSrc.indexOf('const VLM_LAZY_CATEGORY_RE =');
+      const fuseEnd = lvSrc.indexOf('/**\n * 从整图定位结果中筛选', fuseStart);
+      const code =
+        lvSrc.slice(noiseStart, catEnd) +
+        '\n' +
+        lvSrc.slice(fuseStart, fuseEnd).replace('export function fuseVlmItemWithOcr', 'function fuseVlmItemWithOcr') +
+        '\nreturn fuseVlmItemWithOcr;';
+      const fuseVlmItemWithOcr = new Function(code)();
+
+      // 真实云端日志 Event [10] #2：VLM 无空格错品牌「马谛诗枇杷秋梨膏」，OCR 读出「恩济堂」「枇杷」「秋梨膏」
+      const r2 = fuseVlmItemWithOcr(
+        { name: '马谛诗枇杷秋梨膏', category: '冲调饮品', attrs: [] },
+        'po 示 10发4 试与线 恩济堂 中国·北来 枇杷 秋梨膏 PIPA PIPAQIULIGAO',
+        [
+          { text: '恩济堂', confidence: 0.95 },
+          { text: '枇杷', confidence: 0.94 },
+          { text: '秋梨膏', confidence: 0.96 },
+        ],
+        ['饮料', '零食', '其他']
+      );
+      assert.strictEqual(r2.name, '恩济堂 枇杷秋梨膏', '应将无空格错品牌前缀「马谛诗」纠偏为 OCR 真实品牌「恩济堂」');
+      assert.strictEqual(r2.category, '冲调饮品', '秋梨膏应保留冲调饮品分类');
+
+      // 真实云端日志 Event [10] #3：VLM 误判「蒙牛酸酸乳」(5字)，OCR 读出「新升级 无糖口香馆含不格器」
+      const r3 = fuseVlmItemWithOcr(
+        { name: '蒙牛酸酸乳', category: '饮料', attrs: [] },
+        '新升级 无糖口香馆含不格器',
+        [
+          { text: '新升级', confidence: 0.92 },
+          { text: '无糖口香馆含不格器', confidence: 0.93 },
+        ],
+        ['饮料', '零食', '其他']
+      );
+      assert.strictEqual(r3.ocrContradiction, true, 'VLM「蒙牛酸酸乳」与 OCR「无糖口香糖含木糖醇」0字重叠，应标记 ocrContradiction');
+      assert(r3.name.includes('无糖口香糖'), `应纠正口香馆->口香糖并救援品名，实际为: ${r3.name}`);
+      assert.strictEqual(r3.category, '零食', '救援为口香糖后分类应同步纠偏为「零食」');
+    },
+  },
+  {
+    name: '30. [v2.3.10] 疑难小图精准筛选（仅对 #3/#4 触发 392px 单品特写复核，不拖慢已准确的大件商品）与埋点接入回归',
+    fn() {
+      const lvSrc = readText('web/src/utils/localVision.js');
+      const selStart = lvSrc.indexOf('export function selectSuspectItemsForVlmRecheck');
+      const selEnd = lvSrc.indexOf('/**\n * 离线多模态大模型「整图一步定位', selStart);
+      assert(selStart >= 0 && selEnd > selStart, '未找到 selectSuspectItemsForVlmRecheck');
+      const selectSuspect = new Function(
+        lvSrc.slice(selStart, selEnd).replace('export function ', 'function ') +
+          '\nreturn selectSuspectItemsForVlmRecheck;'
+      )();
+
+      // 真实云端日志 Event [9]+[10] 的 5 件商品输入
+      const sampleItems = [
+        { index: 1, name: '凤凰单丛茶', rawVlmName: '凤凰单丛茶', box: { x: 0, y: 0, w: 0.435, h: 0.678 }, ocrText: '花香浓郁 凤凰单丛茶 高山鸭屎香', ocrContradiction: false },
+        { index: 2, name: '恩济堂 枇杷秋梨膏', rawVlmName: '马谛诗枇杷秋梨膏', box: { x: 0.429, y: 0.054, w: 0.121, h: 0.438 }, ocrText: '恩济堂 枇杷 秋梨膏', ocrContradiction: false },
+        { index: 3, name: '无糖口香糖含木糖醇', rawVlmName: '蒙牛酸酸乳', box: { x: 0.54, y: 0.333, w: 0.101, h: 0.261 }, ocrText: '新升级 无糖口香馆含不格器', ocrContradiction: true },
+        { index: 4, name: '蒙牛酸酸乳', rawVlmName: '蒙牛酸酸乳', box: { x: 0.641, y: 0.333, w: 0.118, h: 0.261 }, ocrText: 'i送M', ocrContradiction: false },
+        { index: 5, name: '瑞幸咖啡浓缩咖啡液', rawVlmName: 'luckin coffee浓缩咖啡液', box: { x: 0.778, y: 0.333, w: 0.221, h: 0.345 }, ocrText: 'luckincoffee 浓缩 咖啡液 生娜风味', ocrContradiction: false },
+      ];
+      const suspects = selectSuspect(sampleItems, 2);
+      assert.strictEqual(suspects.length, 2, '应精准挑出 2 件疑难小图');
+      assert.deepStrictEqual(suspects.map((s) => s.index), [2, 3], '应仅挑出 #3(idx=2) 与 #4(idx=3)，不重复复核已准确的 #1/#2/#5');
+      assert(suspects[0].reasons.includes('ocr-contradiction'), '#3 应包含 ocr-contradiction 触发原因');
+      assert(suspects[1].reasons.includes('dup-small-box') && suspects[1].reasons.includes('weak-ocr-small'), '#4 应包含 dup-small-box 与 weak-ocr-small');
+
+      const vueSrc = readText('web/src/components/BatchRecognizeModal.vue');
+      assert(vueSrc.includes('selectSuspectItemsForVlmRecheck(items.value, 2)'), 'BatchRecognizeModal.vue 应在整图识别后调用 selectSuspectItemsForVlmRecheck');
+      assert(vueSrc.includes("recordDebugEvent('vision.vlm.recheck'"), 'BatchRecognizeModal.vue 应上报 vision.vlm.recheck 复核埋点');
     },
   },
 ];

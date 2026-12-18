@@ -5,7 +5,7 @@ const path = require('path');
 
 const distDir = path.resolve(process.argv[2] || path.join(__dirname, '..', 'web', 'dist'));
 const outDir = path.resolve(process.argv[3] || path.join(__dirname, '..', 'bundled-apk'));
-const baseVersion = process.env.APP_VERSION || '2.3.9';
+const baseVersion = process.env.APP_VERSION || '2.3.10';
 const commit = (process.env.GITHUB_SHA || process.env.BUILD_COMMIT || '').slice(0, 7);
 
 if (!fs.existsSync(path.join(distDir, 'index.html'))) {
@@ -32,7 +32,7 @@ const meta = {
   sha256,
   size: buf.length,
   builtAt: new Date().toISOString(),
-  notes: process.env.OTA_NOTES || '新增单条覆盖式调试模式：开启录制全量操作与识图/模型日志，关闭自动上传并清除上一次记录',
+  notes: process.env.OTA_NOTES || 'v2.3.10：离线识图 OCR 跨模态纠偏（修正恩济堂/无糖口香糖误判）+ 疑难小图自动 392px 单品特写复核',
 };
 
 fs.writeFileSync(path.join(outDir, 'ota-meta.json'), JSON.stringify(meta, null, 2), 'utf-8');
