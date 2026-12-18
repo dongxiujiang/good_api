@@ -359,11 +359,32 @@ function drawRoundedRectPath(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
-export function cropImageByBox(imageDataUrl, box, padRatio = 0.14, canvasSize = 600, enhance = true) {
-  return new Promise((resolve) => {
-    if (!imageDataUrl || !box) return resolve('');
+let cachedCropSrc = '';
+let cachedCropImgPromise = null;
+
+function loadImageCached(src) {
+  if (cachedCropSrc === src && cachedCropImgPromise) {
+    return cachedCropImgPromise;
+  }
+  cachedCropSrc = src;
+  cachedCropImgPromise = new Promise((resolve, reject) => {
     const img = new Image();
-    img.onload = () => {
+    img.onload = () => resolve(img);
+    img.onerror = () => {
+      if (cachedCropSrc === src) {
+        cachedCropSrc = '';
+        cachedCropImgPromise = null;
+      }
+      reject(new Error('Image decode failed'));
+    };
+    img.src = src;
+  });
+  return cachedCropImgPromise;
+}
+
+export function cropImageByBox(imageDataUrl, box, padRatio = 0.14, canvasSize = 600, enhance = true) {
+  if (!imageDataUrl || !box) return Promise.resolve('');
+  return loadImageCached(imageDataUrl).then((img) => {
       try {
         const iw = img.naturalWidth || img.width;
         const ih = img.naturalHeight || img.height;
@@ -406,14 +427,11 @@ export function cropImageByBox(imageDataUrl, box, padRatio = 0.14, canvasSize = 
         ctx.drawImage(img, x1, y1, cw, ch, dx, dy, dw, dh);
         ctx.restore();
 
-        resolve(canvas.toDataURL('image/jpeg', 0.9));
+        return canvas.toDataURL('image/jpeg', 0.9);
       } catch {
-        resolve('');
+        return '';
       }
-    };
-    img.onerror = () => resolve('');
-    img.src = imageDataUrl;
-  });
+  }).catch(() => '');
 }
 
 export function formatSquareCover(imageDataUrl, canvasSize = 600, enhance = true) {
@@ -948,6 +966,7 @@ export async function releaseVlmModel() {
 function parseVlmJsonWithRescue(rawText) {
   const cleaned = String(rawText || '')
     .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<think>[\s\S]*$/gi, '')
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/i, '')
     .trim();
@@ -960,6 +979,19 @@ function parseVlmJsonWithRescue(rawText) {
   }
   if (s < 0) return null;
   const body = cleaned.slice(s);
+  // 单品截断 JSON 抢救（如 {"ok":true,"name":"玉溪软","cat":"烟）
+  const singleNameMatch = body.match(/"name"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+  const singleOkFalse = /"ok"\s*:\s*false\b/i.test(body);
+  if (!body.includes('"items"') && (singleNameMatch || singleOkFalse)) {
+    const catMatch = body.match(/"(?:cat|category)"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+    const specMatch = body.match(/"spec"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+    return {
+      ok: !singleOkFalse,
+      name: singleNameMatch ? singleNameMatch[1].replace(/\\"/g, '"') : '',
+      cat: catMatch ? catMatch[1].replace(/\\"/g, '"') : '',
+      spec: specMatch ? specMatch[1].replace(/\\"/g, '"') : '',
+    };
+  }
   const sceneMatch = body.match(/"scene"\s*:\s*"((?:[^"\\]|\\.)*)"/);
   const scene = sceneMatch ? sceneMatch[1].replace(/\\"/g, '"') : '';
   const itemsIdx = body.indexOf('"items"');

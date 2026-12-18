@@ -866,14 +866,14 @@ public class LocalVlmEngine {
         File imgFile = new File(tmpDir, "input.jpg");
         int w = bitmap.getWidth();
         int h = bitmap.getHeight();
-        int maxSide = 1024;
+        int maxSide = 512;
         Bitmap scaled = bitmap;
         if (w > maxSide || h > maxSide) {
             float ratio = Math.min((float) maxSide / w, (float) maxSide / h);
             scaled = Bitmap.createScaledBitmap(bitmap, Math.max(1, Math.round(w * ratio)), Math.max(1, Math.round(h * ratio)), true);
         }
         try (FileOutputStream fos = new FileOutputStream(imgFile)) {
-            scaled.compress(Bitmap.CompressFormat.JPEG, 88, fos);
+            scaled.compress(Bitmap.CompressFormat.JPEG, 84, fos);
         } finally {
             if (scaled != bitmap && !scaled.isRecycled()) {
                 scaled.recycle();

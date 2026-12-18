@@ -9,9 +9,14 @@ const DB_NAME = 'dongxiu_visual_index_v1';
 const STORE_NAME = 'product_vectors';
 const DB_VERSION = 1;
 
+let dbPromiseCache = null;
+const storeRecordsCache = new Map();
+
 function openIndexDb() {
-  return new Promise((resolve, reject) => {
+  if (dbPromiseCache) return dbPromiseCache;
+  dbPromiseCache = new Promise((resolve, reject) => {
     if (typeof indexedDB === 'undefined') {
+      dbPromiseCache = null;
       reject(new Error('IndexedDB unavailable'));
       return;
     }
@@ -23,9 +28,33 @@ function openIndexDb() {
         os.createIndex('storeId', 'storeId', { unique: false });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error('Failed to open visual index DB'));
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onclose = () => { dbPromiseCache = null; };
+      resolve(db);
+    };
+    req.onerror = () => {
+      dbPromiseCache = null;
+      reject(req.error || new Error('Failed to open visual index DB'));
+    };
   });
+  return dbPromiseCache;
+}
+
+async function loadStoreRecords(sid) {
+  if (storeRecordsCache.has(sid)) {
+    return storeRecordsCache.get(sid);
+  }
+  const db = await openIndexDb();
+  const records = await new Promise((resolve) => {
+    const tx = db.transaction(STORE_NAME, 'readonly');
+    const idx = tx.objectStore(STORE_NAME).index('storeId');
+    const req = idx.getAll(sid);
+    req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+    req.onerror = () => resolve([]);
+  });
+  storeRecordsCache.set(sid, records);
+  return records;
 }
 
 export function normalizeVector(raw) {
@@ -94,7 +123,10 @@ export async function upsertProductVectors(storeId, product, rawVectors = []) {
         };
         os.put(record);
       };
-      tx.oncomplete = () => resolve(true);
+      tx.oncomplete = () => {
+        storeRecordsCache.delete(sid);
+        resolve(true);
+      };
       tx.onerror = () => resolve(false);
     });
   } catch {
@@ -108,14 +140,7 @@ export async function searchSimilarProduct(storeId, rawQueryVec, threshold = 0.7
   const sid = String(storeId || 'default');
 
   try {
-    const db = await openIndexDb();
-    const records = await new Promise((resolve) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const idx = tx.objectStore(STORE_NAME).index('storeId');
-      const req = idx.getAll(sid);
-      req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
-      req.onerror = () => resolve([]);
-    });
+    const records = await loadStoreRecords(sid);
 
     let best = null;
     for (const rec of records) {
@@ -146,14 +171,7 @@ export async function searchSimilarProduct(storeId, rawQueryVec, threshold = 0.7
 export async function getVisualIndexStats(storeId) {
   const sid = String(storeId || 'default');
   try {
-    const db = await openIndexDb();
-    const records = await new Promise((resolve) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const idx = tx.objectStore(STORE_NAME).index('storeId');
-      const req = idx.getAll(sid);
-      req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
-      req.onerror = () => resolve([]);
-    });
+    const records = await loadStoreRecords(sid);
     let vectorCount = 0;
     for (const r of records) {
       if (Array.isArray(r.vectors)) vectorCount += r.vectors.length;

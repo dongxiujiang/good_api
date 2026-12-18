@@ -19,8 +19,8 @@
             v-if="photoPreview && !recognizing"
             type="button"
             class="btn-sm btn-primary"
-            :disabled="aiAnalyzing"
-            @click="runAiWholeImageAnalysis"
+            :disabled="aiAnalyzing || vlmBusy"
+            @click="runAiWholeImageAnalysis()"
           >
             {{ aiAnalyzing ? 'AI精析中...' : '✨ 在线AI' }}
           </button>
@@ -124,19 +124,19 @@
                 <button
                   type="button"
                   class="btn-sm btn-primary"
-                  :disabled="aiAnalyzing || !photoPreview"
-                  @click="runAiWholeImageAnalysis"
+                  :disabled="aiAnalyzing || vlmBusy || !photoPreview"
+                  @click="runAiWholeImageAnalysis()"
                 >
-                  {{ aiAnalyzing ? '识别中...' : '✨ 在线AI' }}
+                  {{ aiAnalyzing ? '在线识别中...' : '✨ 在线AI' }}
                 </button>
                 <button
                   v-if="hasAnyDownloadedVlm"
                   type="button"
                   class="btn-sm"
-                  :disabled="aiAnalyzing || !photoPreview"
-                  @click="runLocalVlmWholeImageAnalysis"
+                  :disabled="aiAnalyzing || vlmBusy || !photoPreview"
+                  @click="runLocalVlmWholeImageAnalysis()"
                 >
-                  离线大模型
+                  {{ vlmBusy ? (vlmProgressText || '离线精修中...') : '离线大模型' }}
                 </button>
                 <button type="button" class="btn-sm" @click="toggleSelectAll">
                   {{ allSelected ? '全不选' : '全选' }}
@@ -147,6 +147,9 @@
             </div>
             <div v-if="aiScene" class="batch-ai-scene">
               ✨ {{ aiModelUsed ? `[${aiModelUsed}] ` : '' }}整图理解：{{ aiScene }}
+            </div>
+            <div v-if="vlmBusy && vlmProgressText" class="batch-ai-scene" style="color: #1d4ed8; background: rgba(59, 130, 246, 0.1);">
+              🤖 {{ vlmProgressText }}
             </div>
             <div v-if="vlmNotice" class="batch-ai-scene" style="color: #b45309; background: rgba(245, 158, 11, 0.12);">
               ⚠️ {{ vlmNotice }}
@@ -478,6 +481,29 @@ let cropDragState = null;
 
 const photoPreview = ref('');
 const recognizing = ref(false);
+const vlmBusy = ref(false);
+const vlmProgressText = ref('');
+let activeObjectUrl = '';
+
+function setPreviewObjectUrl(blob) {
+  if (activeObjectUrl) {
+    try { URL.revokeObjectURL(activeObjectUrl); } catch {}
+    activeObjectUrl = '';
+  }
+  if (blob) {
+    try {
+      activeObjectUrl = URL.createObjectURL(blob);
+      photoPreview.value = activeObjectUrl;
+    } catch {}
+  }
+}
+
+function clearPreviewObjectUrl() {
+  if (activeObjectUrl) {
+    try { URL.revokeObjectURL(activeObjectUrl); } catch {}
+    activeObjectUrl = '';
+  }
+}
 const aiAnalyzing = ref(false);
 const aiScene = ref('');
 const aiModelUsed = ref('');
@@ -806,15 +832,14 @@ async function processImageBlob(fileOrBlob) {
   await clearBatchDraft();
   await refreshVlmStatus();
 
-  try {
-    photoPreview.value = URL.createObjectURL(fileOrBlob);
-  } catch {}
+  setPreviewObjectUrl(fileOrBlob);
 
   const mode = visionPrefs.value.defaultMode || 'online';
 
   if (!isLocalVisionSupported() || mode === 'online') {
     try {
       const dataUrl = await blobToDataUrl(fileOrBlob);
+      clearPreviewObjectUrl();
       photoPreview.value = await compressDataUrl(dataUrl, 1600, 0.86);
       if (store.token && navigator.onLine !== false) {
         recognizing.value = false;
@@ -861,7 +886,10 @@ async function processImageBlob(fileOrBlob) {
       maxItems: 80,
       confThreshold: 0.25,
     });
-    photoPreview.value = res.imageDataUrl || photoPreview.value;
+    if (res.imageDataUrl) {
+      clearPreviewObjectUrl();
+      photoPreview.value = res.imageDataUrl;
+    }
     fallbackWholeImage.value = res.fallbackWholeImage;
     detectorMode.value = res.detectorMode || '';
     const enhancedItems = await Promise.all(
@@ -988,14 +1016,19 @@ async function applyVisionItems(data, prevLocalItems = []) {
 }
 
 async function runLocalVlmWholeImageAnalysis(explicitModelId = '') {
-  if (!photoPreview.value || aiAnalyzing.value) return;
-  const targetModel = explicitModelId || getReadyVlmModelId();
+  if (!photoPreview.value || aiAnalyzing.value || vlmBusy.value) return;
+  const safeExplicit = typeof explicitModelId === 'string' ? explicitModelId.trim() : '';
+  if (!safeExplicit && (!vlmStatus.value.models || vlmStatus.value.models.length === 0)) {
+    await refreshVlmStatus();
+  }
+  const targetModel = safeExplicit || getReadyVlmModelId();
   if (!targetModel) {
     showToast('请先前往「设置」页下载离线大模型', 'info', 3000);
     goToVlmSettings();
     return;
   }
-  aiAnalyzing.value = true;
+  vlmBusy.value = true;
+  vlmProgressText.value = `准备启动 ${formatVlmShortName(targetModel)} 离线精修...`;
   vlmNotice.value = '';
   const hasLocalBoxes = items.value.length > 0 && !fallbackWholeImage.value;
   recognizing.value = !hasLocalBoxes;
@@ -1015,7 +1048,9 @@ async function runLocalVlmWholeImageAnalysis(explicitModelId = '') {
         targetModel,
         store.currentStoreId || '',
         (cur, total) => {
-          recognizingText.value = `正在逐件高清精修 ${cur}/${total}...`;
+          const msg = `正在用 ${formatVlmShortName(targetModel)} 逐件高清精修 ${cur}/${total}...`;
+          recognizingText.value = msg;
+          vlmProgressText.value = msg;
         }
       );
       aiModelUsed.value = res.model || '单品高清精修';
@@ -1108,13 +1143,14 @@ async function runLocalVlmWholeImageAnalysis(explicitModelId = '') {
     vlmNotice.value = `离线大模型运行失败：${err?.message || '可能是手机剩余内存不足，建议先清理后台或改用 4B/8B 模型'}`;
     showToast(vlmNotice.value, 'error', 4200);
   } finally {
-    aiAnalyzing.value = false;
+    vlmBusy.value = false;
+    vlmProgressText.value = '';
     recognizing.value = false;
   }
 }
 
 async function runAiWholeImageAnalysis() {
-  if (!photoPreview.value || aiAnalyzing.value) return;
+  if (!photoPreview.value || aiAnalyzing.value || vlmBusy.value) return;
   if (!store.token) {
     showToast('请先登录账号后再使用在线 AI 整图精析', 'info');
     return;
@@ -1125,7 +1161,7 @@ async function runAiWholeImageAnalysis() {
     const compressed = await compressDataUrl(photoPreview.value, 1280, 0.86);
     const resp = await api.analyzeBatchVision(
       store.apiBase,
-      { token: store.token, storeId: store.activeStoreId },
+      { token: store.token, storeId: store.currentStoreId },
       { imageBase64: compressed, existingCategories: store.categories }
     );
     const data = resp?.data || {};

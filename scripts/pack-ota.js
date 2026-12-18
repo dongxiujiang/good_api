@@ -5,7 +5,7 @@ const path = require('path');
 
 const distDir = path.resolve(process.argv[2] || path.join(__dirname, '..', 'web', 'dist'));
 const outDir = path.resolve(process.argv[3] || path.join(__dirname, '..', 'bundled-apk'));
-const baseVersion = process.env.APP_VERSION || '2.3.1';
+const baseVersion = process.env.APP_VERSION || '2.3.2';
 const commit = (process.env.GITHUB_SHA || process.env.BUILD_COMMIT || '').slice(0, 7);
 
 if (!fs.existsSync(path.join(distDir, 'index.html'))) {
@@ -32,7 +32,7 @@ const meta = {
   sha256,
   size: buf.length,
   builtAt: new Date().toISOString(),
-  notes: process.env.OTA_NOTES || '修复离线大模型加载失败问题：取消对 Qwen3-VL 误注入思考参数、新增 mmap 自动回退与模型文件完整性校验，并透出真实底层报错原因',
+  notes: process.env.OTA_NOTES || '修复点击离线大模型误传事件对象导致提示未下载、修复在线AI漏传店铺ID、新增逐件精修实时进度条与图片/向量库内存性能优化',
 };
 
 fs.writeFileSync(path.join(outDir, 'ota-meta.json'), JSON.stringify(meta, null, 2), 'utf-8');
