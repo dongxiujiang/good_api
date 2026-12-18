@@ -1141,11 +1141,13 @@ export async function refineBatchPerItemWithLocalVlm(
   existingCategories = [],
   modelId = 'qwen3-vl-4b',
   storeId = '',
-  onProgress = null
+  onProgress = null,
+  shouldAbort = null
 ) {
   if (!Capacitor.isNativePlatform()) {
     throw new Error('离线视觉大模型仅在安卓客户端可用');
   }
+  const isAborted = () => typeof shouldAbort === 'function' && Boolean(shouldAbort());
   const candidates = (localItems || []).slice(0, 12);
   const seenNames = new Set();
   const refined = [];
@@ -1155,6 +1157,9 @@ export async function refineBatchPerItemWithLocalVlm(
   let lastRawPreview = '';
 
   for (let idx = 0; idx < candidates.length; idx++) {
+    if (isAborted()) {
+      return { aborted: true, model: '', elapsedMs: totalMs, refinedCount: vlmAppliedCount, visualHitCount, vlmApplied: false, rawPreview: '', items: [] };
+    }
     const orig = candidates[idx];
     if (typeof onProgress === 'function') {
       onProgress(idx + 1, candidates.length, orig);
@@ -1189,6 +1194,9 @@ export async function refineBatchPerItemWithLocalVlm(
       existingCategories,
       modelId
     );
+    if (isAborted()) {
+      return { aborted: true, model: '', elapsedMs: totalMs, refinedCount: vlmAppliedCount, visualHitCount, vlmApplied: false, rawPreview: '', items: [] };
+    }
     totalMs += res.elapsedMs;
 
     if (!res.applied) {

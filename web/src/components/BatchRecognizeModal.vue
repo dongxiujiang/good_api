@@ -81,13 +81,13 @@
             </button>
           </div>
           <div class="batch-pick-actions">
-            <button type="button" class="btn btn-primary" @click="pickPhoto('camera')">
+            <button type="button" class="btn btn-primary" :disabled="pickingPhoto || recognizing" @click="pickPhoto('camera')">
               <Camera :size="16" />
-              <span>立即拍照</span>
+              <span>{{ pickingPhoto ? '正在打开...' : '立即拍照' }}</span>
             </button>
-            <button type="button" class="btn btn-outline" @click="pickPhoto('gallery')">
+            <button type="button" class="btn btn-outline" :disabled="pickingPhoto || recognizing" @click="pickPhoto('gallery')">
               <ImageIcon :size="16" />
-              <span>相册选图</span>
+              <span>{{ pickingPhoto ? '正在打开...' : '相册选图' }}</span>
             </button>
           </div>
         </div>
@@ -141,8 +141,8 @@
                 <button type="button" class="btn-sm" @click="toggleSelectAll">
                   {{ allSelected ? '全不选' : '全选' }}
                 </button>
-                <button type="button" class="btn-sm" @click="pickPhoto('camera')">重拍</button>
-                <button type="button" class="btn-sm" @click="pickPhoto('gallery')">换图</button>
+                <button type="button" class="btn-sm" :disabled="pickingPhoto || recognizing" @click="pickPhoto('camera')">重拍</button>
+                <button type="button" class="btn-sm" :disabled="pickingPhoto || recognizing" @click="pickPhoto('gallery')">换图</button>
               </div>
             </div>
             <div v-if="aiScene" class="batch-ai-scene">
@@ -489,9 +489,11 @@ const cropPreviewZoomed = ref(false);
 let cropDragState = null;
 
 const photoPreview = ref('');
+const pickingPhoto = ref(false);
 const recognizing = ref(false);
 const vlmBusy = ref(false);
 const vlmProgressText = ref('');
+let activeRunId = 0;
 let activeObjectUrl = '';
 
 function setPreviewObjectUrl(blob) {
@@ -691,8 +693,13 @@ watch(
 );
 
 function resetState() {
+  activeRunId += 1;
+  clearPreviewObjectUrl();
   photoPreview.value = '';
+  pickingPhoto.value = false;
   recognizing.value = false;
+  vlmBusy.value = false;
+  vlmProgressText.value = '';
   aiAnalyzing.value = false;
   aiScene.value = '';
   aiModelUsed.value = '';
@@ -705,6 +712,7 @@ function resetState() {
   items.value = [];
   errorMsg.value = '';
   isOldApkError.value = false;
+  cropPreviewZoomed.value = false;
   cropEditor.value = {
     open: false,
     item: null,
@@ -748,9 +756,11 @@ async function confirmDiscardAndClose() {
 }
 
 async function pickPhoto(source) {
+  if (pickingPhoto.value) return;
   errorMsg.value = '';
   isOldApkError.value = false;
   if (Capacitor.isNativePlatform()) {
+    pickingPhoto.value = true;
     try {
       const photo = await CapCamera.getPhoto({
         quality: 88,
@@ -761,6 +771,7 @@ async function pickPhoto(source) {
       if (photo.webPath) {
         const resp = await fetch(photo.webPath);
         const blob = await resp.blob();
+        pickingPhoto.value = false;
         await processImageBlob(blob);
       } else {
         errorMsg.value = '未获取到拍摄的照片，请重试或改用相册选图';
@@ -772,6 +783,8 @@ async function pickPhoto(source) {
       errorMsg.value = `调用${source === 'camera' ? '摄像头' : '相册'}失败：${msg || '请检查相机权限'}`;
       showToast(errorMsg.value, 'error', 3600);
       return;
+    } finally {
+      pickingPhoto.value = false;
     }
   }
   if (source === 'camera') cameraInput.value?.click();
@@ -827,7 +840,11 @@ async function blobToDataUrl(fileOrBlob) {
 }
 
 async function processImageBlob(fileOrBlob) {
+  const runId = ++activeRunId;
   recognizing.value = true;
+  vlmBusy.value = false;
+  vlmProgressText.value = '';
+  aiAnalyzing.value = false;
   recognizingText.value = '正在识别商品...';
   recognizingSubtext.value = '请稍候，正在分析画面中的商品';
   errorMsg.value = '';
@@ -840,6 +857,7 @@ async function processImageBlob(fileOrBlob) {
   vlmNotice.value = '';
   await clearBatchDraft();
   await refreshVlmStatus();
+  if (runId !== activeRunId) return;
 
   setPreviewObjectUrl(fileOrBlob);
 
@@ -848,18 +866,20 @@ async function processImageBlob(fileOrBlob) {
   if (!isLocalVisionSupported() || mode === 'online') {
     try {
       const dataUrl = await blobToDataUrl(fileOrBlob);
+      if (runId !== activeRunId) return;
       clearPreviewObjectUrl();
       photoPreview.value = await compressDataUrl(dataUrl, 1600, 0.86);
+      if (runId !== activeRunId) return;
       if (store.token && navigator.onLine !== false) {
         recognizing.value = false;
-        await runAiWholeImageAnalysis();
+        await runAiWholeImageAnalysis(runId);
         return;
       }
       const readyVlm = getReadyVlmModelId();
       if (readyVlm) {
         recognizing.value = false;
         showToast('当前离线，已自动切换本地离线大模型识别', 'info', 2600);
-        await runLocalVlmWholeImageAnalysis(readyVlm);
+        await runLocalVlmWholeImageAnalysis(readyVlm, runId);
         return;
       }
       if (!isLocalVisionSupported()) {
@@ -868,6 +888,7 @@ async function processImageBlob(fileOrBlob) {
         return;
       }
     } catch (err) {
+      if (runId !== activeRunId) return;
       errorMsg.value = `图片读取失败：${err?.message || err}`;
       recognizing.value = false;
       return;
@@ -893,8 +914,9 @@ async function processImageBlob(fileOrBlob) {
       storeGoodsList: store.goodsList,
       storeId: store.currentStoreId || '',
       maxItems: 80,
-      confThreshold: 0.25,
+      confThreshold: 0.18,
     });
+    if (runId !== activeRunId) return;
     if (res.imageDataUrl) {
       clearPreviewObjectUrl();
       photoPreview.value = res.imageDataUrl;
@@ -912,6 +934,7 @@ async function processImageBlob(fileOrBlob) {
         return { ...it, originalBox: origBox, cropBase64: cover, sampleBase64List: [] };
       })
     );
+    if (runId !== activeRunId) return;
     items.value = enhancedItems;
     activeIndex.value = enhancedItems[0]?.index || 0;
     flushSaveDraft();
@@ -919,7 +942,7 @@ async function processImageBlob(fileOrBlob) {
 
     const readyVlm = mode === 'offline-vlm' ? getReadyVlmModelId() : '';
     if (readyVlm) {
-      await runLocalVlmWholeImageAnalysis(readyVlm);
+      await runLocalVlmWholeImageAnalysis(readyVlm, runId);
       return;
     }
 
@@ -932,6 +955,7 @@ async function processImageBlob(fileOrBlob) {
       showToast('未检测到商品，请靠近重拍', 'info');
     }
   } catch (err) {
+    if (runId !== activeRunId) return;
     const msg = String(err?.message || err || '多商品识别失败');
     if (/not implemented|unimplemented/i.test(msg)) {
       isOldApkError.value = true;
@@ -942,7 +966,9 @@ async function processImageBlob(fileOrBlob) {
     photoPreview.value = '';
     showToast(errorMsg.value, 'error', 4000);
   } finally {
-    recognizing.value = false;
+    if (runId === activeRunId) {
+      recognizing.value = false;
+    }
   }
 }
 
@@ -1024,12 +1050,14 @@ async function applyVisionItems(data, prevLocalItems = []) {
   return mapped.length;
 }
 
-async function runLocalVlmWholeImageAnalysis(explicitModelId = '') {
+async function runLocalVlmWholeImageAnalysis(explicitModelId = '', inheritedRunId = null) {
   if (!photoPreview.value || aiAnalyzing.value || vlmBusy.value) return;
+  const runId = typeof inheritedRunId === 'number' ? inheritedRunId : ++activeRunId;
   const safeExplicit = typeof explicitModelId === 'string' ? explicitModelId.trim() : '';
   if (!safeExplicit && (!vlmStatus.value.models || vlmStatus.value.models.length === 0)) {
     await refreshVlmStatus();
   }
+  if (runId !== activeRunId) return;
   const targetModel = safeExplicit || getReadyVlmModelId();
   if (!targetModel) {
     showToast('请先前往「设置」页下载离线大模型', 'info', 3000);
@@ -1057,11 +1085,14 @@ async function runLocalVlmWholeImageAnalysis(explicitModelId = '') {
         targetModel,
         store.currentStoreId || '',
         (cur, total) => {
+          if (runId !== activeRunId) return;
           const msg = `正在用 ${formatVlmShortName(targetModel)} 逐件高清精修 ${cur}/${total}...`;
           recognizingText.value = msg;
           vlmProgressText.value = msg;
-        }
+        },
+        () => runId !== activeRunId
       );
+      if (runId !== activeRunId || res?.aborted) return;
       aiModelUsed.value = res.model || '单品高清精修';
       const mapped = (res.items || []).map((it, idx) => {
         const rawCat = String(it.rawCategory || it.category || '').trim();
@@ -1099,6 +1130,7 @@ async function runLocalVlmWholeImageAnalysis(explicitModelId = '') {
       }
     } else {
       const compressed = await compressDataUrl(photoPreview.value, 840, 0.86);
+      if (runId !== activeRunId) return;
       const firstOcr = prevLocalItems[0]?.ocrText || '';
       const firstBc = prevLocalItems[0]?.barcode || '';
       const single = await identifySingleItemWithLocalVlm(
@@ -1108,6 +1140,7 @@ async function runLocalVlmWholeImageAnalysis(explicitModelId = '') {
         store.categories,
         targetModel
       );
+      if (runId !== activeRunId) return;
       aiModelUsed.value = single.applied
         ? `单品高清精修 · ${formatVlmShortName(targetModel)}`
         : `单品精修 · ${formatVlmShortName(targetModel)}（未生效）`;
@@ -1121,6 +1154,7 @@ async function runLocalVlmWholeImageAnalysis(explicitModelId = '') {
         const matchedCat = store.categories.find((c) => c === single.cat) || '';
         const suggestedCat = matchedCat ? '' : single.cat;
         const emb = prevLocalItems[0]?.embedding || (await extractProductEmbedding(compressed)) || [];
+        if (runId !== activeRunId) return;
         items.value = [{
           index: 1,
           confidence: 0.92,
@@ -1149,17 +1183,21 @@ async function runLocalVlmWholeImageAnalysis(explicitModelId = '') {
       }
     }
   } catch (err) {
+    if (runId !== activeRunId) return;
     vlmNotice.value = `离线大模型运行失败：${err?.message || '可能是手机剩余内存不足，建议先清理后台或改用 4B/8B 模型'}`;
     showToast(vlmNotice.value, 'error', 4200);
   } finally {
-    vlmBusy.value = false;
-    vlmProgressText.value = '';
-    recognizing.value = false;
+    if (runId === activeRunId) {
+      vlmBusy.value = false;
+      vlmProgressText.value = '';
+      recognizing.value = false;
+    }
   }
 }
 
-async function runAiWholeImageAnalysis() {
+async function runAiWholeImageAnalysis(inheritedRunId = null) {
   if (!photoPreview.value || aiAnalyzing.value || vlmBusy.value) return;
+  const runId = typeof inheritedRunId === 'number' ? inheritedRunId : ++activeRunId;
   if (!store.token) {
     showToast('请先登录账号后再使用在线 AI 整图精析', 'info');
     return;
@@ -1168,21 +1206,27 @@ async function runAiWholeImageAnalysis() {
   try {
     const prevLocalItems = [...items.value];
     const compressed = await compressDataUrl(photoPreview.value, 1280, 0.86);
+    if (runId !== activeRunId) return;
     const resp = await api.analyzeBatchVision(
       store.apiBase,
       { token: store.token, storeId: store.currentStoreId },
       { imageBase64: compressed, existingCategories: store.categories }
     );
+    if (runId !== activeRunId) return;
     const data = resp?.data || {};
     data.model = data.model ? `在线AI · ${data.model}` : '在线AI · Qwen3.8-Flash';
     const cnt = await applyVisionItems(data, prevLocalItems);
+    if (runId !== activeRunId) return;
     if (cnt > 0) {
       showToast(`在线 AI 精析完成：识别出 ${cnt} 件商品`, 'success');
     }
   } catch (err) {
+    if (runId !== activeRunId) return;
     showToast(err?.message || '在线 AI 整图精析暂不可用，已保留当前结果', 'error', 3600);
   } finally {
-    aiAnalyzing.value = false;
+    if (runId === activeRunId) {
+      aiAnalyzing.value = false;
+    }
   }
 }
 

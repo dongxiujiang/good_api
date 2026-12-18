@@ -267,7 +267,12 @@ function attachListeners() {
   };
   console.error = (...args) => {
     try {
-      recordDebugEvent('console.error', args.map((a) => (typeof a === 'string' ? a : '')).filter(Boolean).join(' ').slice(0, 200) || 'error', sanitizeValue(args), 'error');
+      const joined = args.map((a) => (typeof a === 'string' ? a : (a?.message || ''))).filter(Boolean).join(' ').slice(0, 200);
+      if (/user cancelled photos app/i.test(joined)) {
+        recordDebugEvent('ui.cancel', '用户取消了拍照或选图', null, 'info');
+      } else {
+        recordDebugEvent('console.error', joined || 'error', sanitizeValue(args), 'error');
+      }
     } catch {}
     return origConsoleError.apply(console, args);
   };

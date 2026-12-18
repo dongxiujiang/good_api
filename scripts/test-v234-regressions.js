@@ -210,8 +210,50 @@ const tests = [
       const m = pluginSrc.match(/getFloat\("confThreshold",\s*([0-9.]+)f\)/);
       assert(m && parseFloat(m[1]) <= 0.22, 'SKU-110K confThreshold 应 <= 0.22 防漏检');
 
-      assert(readText('web/android/app/build.gradle').includes('versionName "2.3.4"'), 'Gradle 版本号应为 2.3.4');
-      assert(readText('scripts/pack-ota.js').includes("'2.3.4'"), 'OTA 脚本版本号应为 2.3.4');
+      assert(readText('web/android/app/build.gradle').includes('versionName "2.3.5"'), 'Gradle 版本号应为 2.3.5');
+      assert(readText('scripts/pack-ota.js').includes("'2.3.5'"), 'OTA 脚本版本号应为 2.3.5');
+    },
+  },
+  {
+    name: '15. [v2.3.5] 前端 SKU-110K 阈值不再硬编码 0.25 覆盖原生（应 <= 0.20）',
+    fn() {
+      const vueSrc = readText('web/src/components/BatchRecognizeModal.vue');
+      const m = vueSrc.match(/confThreshold:\s*([0-9.]+)/);
+      assert(m, '未找到前端 confThreshold 配置');
+      assert(parseFloat(m[1]) <= 0.20, `前端 confThreshold=${m[1]} 偏高，覆盖了原生 0.20 阈值`);
+    },
+  },
+  {
+    name: '16. [v2.3.5] 幽灵后台 VLM 任务串台与状态锁死防护（activeRunId + shouldAbort + resetState 清空 vlmBusy）',
+    fn() {
+      const vueSrc = readText('web/src/components/BatchRecognizeModal.vue');
+      assert(vueSrc.includes('let activeRunId = 0'), '缺少 activeRunId 任务代际隔离');
+      assert(vueSrc.includes('if (runId !== activeRunId) return;'), '异步回调后缺少 runId 过期丢弃检查');
+      assert(vueSrc.includes('() => runId !== activeRunId'), '调用 refineBatchPerItemWithLocalVlm 未传入 shouldAbort 回调');
+      const resetIdx = vueSrc.indexOf('function resetState()');
+      const resetBody = vueSrc.slice(resetIdx, resetIdx + 600);
+      assert(resetBody.includes('vlmBusy.value = false'), 'resetState 必须重置 vlmBusy，否则切在线 AI 会被锁死');
+      assert(resetBody.includes('activeRunId += 1'), 'resetState 必须递增 activeRunId 中止旧任务');
+
+      const lvSrc = readText('web/src/utils/localVision.js');
+      assert(lvSrc.includes('shouldAbort = null') && lvSrc.includes('if (isAborted())'), 'refineBatchPerItemWithLocalVlm 缺少 shouldAbort 中断逻辑');
+    },
+  },
+  {
+    name: '17. [v2.3.5] pickPhoto 防连点重入锁（防止连点相册并发 3 次重复识图）',
+    fn() {
+      const vueSrc = readText('web/src/components/BatchRecognizeModal.vue');
+      assert(vueSrc.includes('const pickingPhoto = ref(false)'), '缺少 pickingPhoto 防重入锁');
+      assert(vueSrc.includes('if (pickingPhoto.value) return;'), 'pickPhoto 入口缺少防重入拦截');
+      assert(vueSrc.includes(':disabled="pickingPhoto || recognizing"'), '拍照/相册/重拍/换图按钮缺少禁用防连点');
+    },
+  },
+  {
+    name: '18. [v2.3.5] 用户取消相机/相册（User cancelled photos app）不计入 errorCount',
+    fn() {
+      const drSrc = readText('web/src/utils/debugRecorder.js');
+      assert(drSrc.includes('user cancelled photos app'), 'debugRecorder.js 应识别 User cancelled photos app');
+      assert(drSrc.includes("'ui.cancel'"), '用户取消选图应记录为 info 级别 ui.cancel 而非 error');
     },
   },
 ];
