@@ -210,8 +210,8 @@ const tests = [
       const m = pluginSrc.match(/getFloat\("confThreshold",\s*([0-9.]+)f\)/);
       assert(m && parseFloat(m[1]) <= 0.22, 'SKU-110K confThreshold 应 <= 0.22 防漏检');
 
-      assert(readText('web/android/app/build.gradle').includes('versionName "2.3.8"'), 'Gradle 版本号应为 2.3.8');
-      assert(readText('scripts/pack-ota.js').includes("'2.3.8'"), 'OTA 脚本版本号应为 2.3.8');
+      assert(readText('web/android/app/build.gradle').includes('versionName "2.3.9"'), 'Gradle 版本号应为 2.3.9');
+      assert(readText('scripts/pack-ota.js').includes("'2.3.9'"), 'OTA 脚本版本号应为 2.3.9');
     },
   },
   {
@@ -402,12 +402,12 @@ const tests = [
     },
   },
   {
-    name: '26. [v2.3.8] 离线整图提示词禁止「其他」与编造规格，9B/8B 整图分辨率升至 728px',
+    name: '26. [v2.3.9] 离线整图分辨率采用 28 倍数（560/504px）防 187s 卡顿与重复塌缩，且按空间 IoU 去重不误删异位商品',
     fn() {
       const lvSrc = readText('web/src/utils/localVision.js');
-      assert(lvSrc.includes('严禁填「其他」或「未分类」'), '整图提示词应明确禁止填写「其他」');
-      assert(lvSrc.includes('严禁猜测 10g/100ml/100克'), '整图提示词应明确禁止猜测不存在的规格数字');
-      assert(lvSrc.includes("modelId === 'qwen3.5-9b' || modelId === 'qwen3-vl-8b' ? 728 : 616"), '9B/8B 整图分辨率应提升至 728');
+      assert(lvSrc.includes("modelId === 'qwen3.5-9b' || modelId === 'qwen3-vl-8b' ? 560 : 504"), '9B/8B 整图分辨率应为 560px（28 的整数倍）');
+      assert(lvSrc.includes('maxTokens: 380'), '整图 maxTokens 应精简为 380 防重复生成');
+      assert(lvSrc.includes('computeBoxIoU(box, kept.box) > 0.45'), '整图去重必须按空间 IoU > 0.45，不得按品名误删非重叠真实商品');
     },
   },
   {
@@ -417,6 +417,47 @@ const tests = [
       assert(vueSrc.includes('analyzeCropWithLocalOcrAndEmbedding'), 'BatchRecognizeModal.vue 应调用 analyzeCropWithLocalOcrAndEmbedding');
       assert(vueSrc.includes('fuseVlmItemWithOcr('), 'BatchRecognizeModal.vue 应调用 fuseVlmItemWithOcr 进行 OCR 融合校对');
       assert(vueSrc.includes("recordDebugEvent('vision.ocr.fuse'"), '应上报 vision.ocr.fuse 埋点以便对比校对前后变化');
+    },
+  },
+  {
+    name: '28. [v2.3.9] 高清 OCR 救援 VLM 幻觉短名（「茶里」->「凤凰单丛茶 高山鸭屎香」）与瑞幸浓缩咖啡液补全单元测试',
+    fn() {
+      const lvSrc = readText('web/src/utils/localVision.js');
+      const noiseStart = lvSrc.indexOf('const NOISE_PATTERNS =');
+      const catEnd = lvSrc.indexOf('const VISUAL_LABEL_ZH =');
+      const fuseStart = lvSrc.indexOf('const VLM_LAZY_CATEGORY_RE =');
+      const fuseEnd = lvSrc.indexOf('/**\n * 离线多模态大模型「整图一步定位', fuseStart);
+      const code =
+        lvSrc.slice(noiseStart, catEnd) +
+        '\n' +
+        lvSrc.slice(fuseStart, fuseEnd).replace('export function fuseVlmItemWithOcr', 'function fuseVlmItemWithOcr') +
+        '\nreturn fuseVlmItemWithOcr;';
+      const fuseVlmItemWithOcr = new Function(code)();
+
+      // 真实日志 Event [9] 样本 1：VLM 误吐「茶里」+ 分类「冲调饮品」，OCR 读出「凤凰单从茶」「高山鸭屎香」「净含量：100克」
+      const rTea = fuseVlmItemWithOcr(
+        { name: '茶里', category: '冲调饮品', attrs: [] },
+        '木东 EU DONC 0t 花香浓郁·醇爽回甘 凤凰单从茶 GAOSHAN YA SHIXIANG 高山鸭屎香 TEA 净含量：100克',
+        [
+          { text: '花香浓郁·醇爽回甘', confidence: 0.92 },
+          { text: '凤凰单从茶', confidence: 0.96 },
+          { text: '高山鸭屎香', confidence: 0.95 },
+          { text: '净含量：100克', confidence: 0.97 },
+        ],
+        ['饮料', '零食', '其他']
+      );
+      assert.strictEqual(rTea.name, '凤凰单丛茶 高山鸭屎香', '应自动纠偏单从茶->单丛茶并用高清 OCR 救援「茶里」');
+      assert.strictEqual(rTea.category, '茶饮', '救援后分类应同步修正为「茶饮」');
+      assert.strictEqual(rTea.attrs[0]?.value, '100克', '应提取 OCR 真实净含量 100克');
+
+      // 真实日志 Event [9] 样本 2：VLM 仅输出「luckin coffee」，OCR 读出「啡液 浓缩」
+      const rCoffee = fuseVlmItemWithOcr(
+        { name: 'luckin coffee', category: '冲调饮品', attrs: [] },
+        'luckincoffee CONCENTRATE LIOUID COFFEE 啡液 浓缩 0糖0脂 生廊风味',
+        [{ text: '啡液', confidence: 0.91 }, { text: '浓缩', confidence: 0.93 }],
+        ['饮料', '零食']
+      );
+      assert.strictEqual(rCoffee.name, '瑞幸咖啡浓缩咖啡液', '应结合 OCR 浓缩+啡液补全为瑞幸咖啡浓缩咖啡液');
     },
   },
 ];

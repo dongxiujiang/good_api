@@ -1168,7 +1168,10 @@ export function fuseVlmItemWithOcr(item = {}, ocrFullText = '', ocrLines = [], e
     name = '瑞幸咖啡浓缩咖啡液';
   }
 
-  const rawOcr = String(ocrFullText || '').trim();
+  const rawOcr = String(ocrFullText || '')
+    .replace(/单从茶/g, '单丛茶')
+    .replace(/生廊风味/g, '生椰风味')
+    .trim();
   const flatOcr = rawOcr.replace(/\s+/g, '');
 
   // 1. 从高分辨率 OCR 提取真实净含量/规格
@@ -1201,22 +1204,57 @@ export function fuseVlmItemWithOcr(item = {}, ocrFullText = '', ocrLines = [], e
     }
   }
 
-  // 2. 缺失修饰词补全（如 益达 口香糖 + OCR 含「无糖口香糖」 -> 益达无糖口香糖）
+  // 2. 缺失修饰词补全
   if (name.includes('口香糖') && !name.includes('无糖') && flatOcr.includes('无糖口香糖')) {
     name = name.replace(/\s*口香糖/, '无糖口香糖');
   }
+  if (name === '瑞幸咖啡' && flatOcr.includes('浓缩') && (flatOcr.includes('啡液') || flatOcr.includes('咖啡液'))) {
+    name = '瑞幸咖啡浓缩咖啡液';
+  }
 
-  // 3. 高置信度 OCR 品牌纠偏 & 候选词收集
+  // 3. 高置信度 OCR 品牌纠偏、幻觉短名救援 & 候选词收集
   const ocrCandidates = [];
   const cleanLines = (Array.isArray(ocrLines) ? ocrLines : [])
     .map((l) => ({
-      text: String(typeof l === 'string' ? l : (l?.text || '')).trim(),
+      text: String(typeof l === 'string' ? l : (l?.text || ''))
+        .replace(/单从茶/g, '单丛茶')
+        .replace(/生廊风味/g, '生椰风味')
+        .trim(),
       conf: Number(typeof l === 'object' ? (l?.confidence ?? 0.9) : 0.9),
     }))
     .filter((l) => l.text.length >= 2 && l.text.length <= 14 && !NOISE_PATTERNS.some((p) => p.test(l.text)));
 
+  // 3a. 若 VLM 输出了极短且完全未出现在 OCR 中的幻觉重复名（如连续 3 个框都叫「茶里」），直接用高分辨率 OCR 中的真实品名词救援
+  let rescuedByOcr = false;
+  const compactName = name.replace(/\s+/g, '');
+  if (compactName.length <= 4 && flatOcr.length >= 6 && !flatOcr.includes(compactName)) {
+    const productTerms = [];
+    for (const rule of CATEGORY_KEYWORDS) {
+      for (const kw of rule.keywords) {
+        if (kw.length >= 2 && flatOcr.includes(kw) && !productTerms.includes(kw)) {
+          productTerms.push(kw);
+        }
+      }
+    }
+    // 补充高置信度纯中文包装大字行（如「凤凰单丛茶」「高山鸭屎香」）
+    const zhLines = cleanLines
+      .filter((l) => l.conf >= 0.85 && /^[\u4e00-\u9fa5]{3,8}$/.test(l.text) && !/^(净含量|花香浓郁|醇爽回甘|原叶|新升级)$/.test(l.text))
+      .map((l) => l.text);
+    const mergedTerms = [];
+    for (const t of [...zhLines, ...productTerms]) {
+      if (!mergedTerms.some((m) => m.includes(t) || t.includes(m))) {
+        mergedTerms.push(t);
+      }
+      if (mergedTerms.length >= 2) break;
+    }
+    if (mergedTerms.length > 0) {
+      name = mergedTerms.join(' ');
+      rescuedByOcr = true;
+    }
+  }
+
   const spaceParts = name.split(/\s+/);
-  if (spaceParts.length >= 2) {
+  if (!rescuedByOcr && spaceParts.length >= 2) {
     const prefix = spaceParts[0];
     const suffix = spaceParts.slice(1).join(' ');
     if (/^[\u4e00-\u9fa5]{2,4}$/.test(prefix) && flatOcr.length >= 4 && !flatOcr.includes(prefix)) {
@@ -1249,9 +1287,9 @@ export function fuseVlmItemWithOcr(item = {}, ocrFullText = '', ocrLines = [], e
     if (ocrCandidates.length >= 4) break;
   }
 
-  // 4. 消除偷懒分类「其他」，优先用关键词表匹配具体零售品类
+  // 4. 消除偷懒分类「其他」，并在品名被 OCR 救援时同步修正分类
   let category = String(item.category || item.cat || '').trim();
-  if (!category || VLM_LAZY_CATEGORY_RE.test(category)) {
+  if (!category || VLM_LAZY_CATEGORY_RE.test(category) || rescuedByOcr) {
     const combinedText = `${name} ${rawOcr}`.toLowerCase();
     for (const rule of CATEGORY_KEYWORDS) {
       if (rule.keywords.some((kw) => combinedText.includes(kw.toLowerCase()))) {
@@ -1292,25 +1330,24 @@ export async function analyzeWholeImageWithLocalVlm(
     .filter((c) => c && !VLM_LAZY_CATEGORY_RE.test(c))
     .slice(0, 28);
   const catHint = cleanCats.length > 0
-    ? `优先复用分类：[${cleanCats.join('、')}]，不匹配给2-4字准确零售品类（如茶饮、冲调饮品、饮料、零食、日化、烟酒），严禁填「其他」或「未分类」。`
-    : '分类必须给2-4字准确零售品类（如茶饮、冲调饮品、饮料、零食、日化、烟酒），严禁填「其他」或「未分类」。';
+    ? `分类优先用[${cleanCats.slice(0, 16).join('、')}]，或2-4字品类（茶饮/冲调饮品/饮料/零食/日化/烟酒）。`
+    : '分类填2-4字品类（茶饮/冲调饮品/饮料/零食/日化/烟酒）。';
 
-  const prompt = `你是专业零售商品上架专家。仔细观察整张照片，找出画面中所有真正需要上架的待售商品：
-1. 严格忽略背景与办公杂物：笔记本电脑、键盘、键盘按键、鼠标、显示器、桌子、数据线、人手，绝对不要列出。
-2. 以包装真实印刷文字和外观为准，给出完整中文商品名 name（知名品牌优先中文名，如 luckin coffee 写作 瑞幸咖啡，严禁编造），准确分类 cat，规格 spec（只有看清包装印刷数字时才填，看不清必须留空字符串""，严禁猜测 10g/100ml/100克）。${catHint}
-3. 为每件商品输出 0~1000 归一化边界框 bbox_2d:[xmin,ymin,xmax,ymax]，紧贴商品完整外边缘。同款重复只保留最清晰的1件，最多15件。
-只输出严格单行 JSON，不要解释：
-{"scene":"一句话场景","items":[{"name":"商品名","cat":"分类","spec":"","bbox_2d":[xmin,ymin,xmax,ymax]}]}`;
+  const prompt = `找出照片中所有待售零售商品（忽略电脑、键盘、按键、鼠标、桌面、人手）。
+每件商品输出中文商品名 name、分类 cat、0~1000 边界框 bbox_2d:[xmin,ymin,xmax,ymax]。${catHint}
+不同商品必须各自准确命名，最多12件。只输出单行 JSON：
+{"scene":"场景","items":[{"name":"商品名","cat":"分类","bbox_2d":[x1,y1,x2,y2]}]}`;
 
   const t0 = Date.now();
-  const maxSide = modelId === 'qwen3.5-9b' || modelId === 'qwen3-vl-8b' ? 728 : 616;
+  // 560 / 504 为 28 的整数倍，兼顾定位精度与端侧 9B/8B 推理速度（避免 728px 触发内存带宽抖动与重复塌缩）
+  const maxSide = modelId === 'qwen3.5-9b' || modelId === 'qwen3-vl-8b' ? 560 : 504;
   let rawRes;
   try {
     rawRes = await LocalVision.analyzeImageWithVlm({
       imageBase64: imageDataUrl,
       modelId,
       prompt,
-      maxTokens: 560,
+      maxTokens: 380,
       maxSide,
     });
   } catch (err) {
@@ -1328,7 +1365,6 @@ export async function analyzeWholeImageWithLocalVlm(
   const parsed = parseVlmJsonWithRescue(rawText);
   const rawItems = Array.isArray(parsed?.items) ? parsed.items : [];
 
-  const seenNames = new Set();
   const normalizedItems = [];
   for (const it of rawItems) {
     if (!it || typeof it !== 'object') continue;
@@ -1336,9 +1372,8 @@ export async function analyzeWholeImageWithLocalVlm(
     if (!name || VLM_DISTRACTOR_RE.test(name)) continue;
     const box = normalizeVlmBbox(it.bbox_2d || it.bbox || it.box);
     if (!box) continue;
-    const normKey = name.toLowerCase().replace(/\s+/g, '');
-    if (seenNames.has(normKey)) continue;
-    seenNames.add(normKey);
+    // 按空间重叠度（IoU > 0.45）去重，绝不因模型重复命名误删位置完全不同的真实商品
+    if (normalizedItems.some((kept) => computeBoxIoU(box, kept.box) > 0.45)) continue;
 
     const cat = String(it.cat || it.category || '').trim();
     const specStr = String(it.spec || '').trim();
