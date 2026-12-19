@@ -63,7 +63,8 @@ const tests = [
       for (const forbidden of ['yolo11n_640.onnx', 'cocoSession']) {
         assert(!onnxSrc.includes(forbidden), `OnnxVisionEngine.java 不应残留旧引用: ${forbidden}`);
       }
-      assert(onnxSrc.includes('sku110k-yolo11-n640.onnx'), '缺少 SKU-110K 检测模型引用');
+      assert(onnxSrc.includes('yoloe-26s-pf-det.onnx'), '缺少 YOLOE-26s-pf 检测模型引用');
+      assert(onnxSrc.includes('yoloe_pf_excluded_ids.txt'), '缺少 YOLOE 非商品背景类黑名单引用');
       assert(onnxSrc.includes('pp_shituv2_rec.onnx'), '缺少 PP-ShiTuV2 视觉特征模型引用');
     },
   },
@@ -210,8 +211,8 @@ const tests = [
       const m = pluginSrc.match(/getFloat\("confThreshold",\s*([0-9.]+)f\)/);
       assert(m && parseFloat(m[1]) <= 0.22, 'SKU-110K confThreshold 应 <= 0.22 防漏检');
 
-      assert(readText('web/android/app/build.gradle').includes('versionName "2.3.13"'), 'Gradle 版本号应为 2.3.13');
-      assert(readText('scripts/pack-ota.js').includes("'2.3.13'"), 'OTA 脚本版本号应为 2.3.13');
+      assert(readText('web/android/app/build.gradle').includes('versionName "2.3.14"'), 'Gradle 版本号应为 2.3.14');
+      assert(readText('scripts/pack-ota.js').includes("'2.3.14'"), 'OTA 脚本版本号应为 2.3.14');
     },
   },
   {
@@ -264,7 +265,7 @@ const tests = [
       assert(onnxSrc.includes('detectProductsMultiScale'), 'OnnxVisionEngine.java 缺少 SAHI 多尺度切片检测方法');
       assert(onnxSrc.includes('origW * 0.60f'), 'SAHI 2x2 重叠切片比例（60% 宽/高，20% 重叠）缺失');
       assert(pluginSrc.includes('onnxEngine.detectProductsMultiScale'), 'LocalVisionPlugin.java 未调用 detectProductsMultiScale');
-      assert(pluginSrc.includes('"sku110k-sahi"'), 'detectorMode 应标记为 sku110k-sahi 便于云端对比');
+      assert(pluginSrc.includes('"yoloe26s-pf-sahi"'), 'detectorMode 应标记为 yoloe26s-pf-sahi 便于云端对比');
     },
   },
   {
@@ -340,7 +341,7 @@ const tests = [
       const applyIdx = vueSrc.indexOf('async function applyVisionItems');
       const applyBody = vueSrc.slice(applyIdx, applyIdx + 4800);
       assert(applyBody.includes('extractProductEmbedding(cropBase64)'), 'applyVisionItems 应在安卓端为每件商品补提 PP-ShiTuV2 512 维指纹');
-      assert(applyBody.includes('searchSimilarProduct(embedding'), 'applyVisionItems 应使用 512 维指纹检索已入库商品');
+      assert(applyBody.includes('await searchSimilarProduct(store.currentStoreId'), 'applyVisionItems 应使用 await searchSimilarProduct(storeId, embedding) 检索已入库商品');
       assert(applyBody.includes('embedding,') && applyBody.includes('visualMatch,'), 'applyVisionItems 映射结果应包含 embedding 与 visualMatch');
     },
   },
@@ -405,7 +406,7 @@ const tests = [
     name: '26. [v2.3.12] 离线整图分辨率采用 Qwen3-VL/3.5 官方 32 倍数（576/512px）与 384px 单品特写，按空间 IoU 去重不误删异位商品',
     fn() {
       const lvSrc = readText('web/src/utils/localVision.js');
-      assert(lvSrc.includes("modelId === 'qwen3.5-9b' || modelId === 'qwen3-vl-8b' ? 576 : 512"), '9B/8B 整图分辨率应为 576px（32 的整数倍）');
+      assert(lvSrc.includes("modelId === 'qwen3.5-9b' ? 576 : 512"), '9B 整图分辨率应为 576px（32 的整数倍）');
       assert(lvSrc.includes('maxTokens: 380'), '整图 maxTokens 应精简为 380 防重复生成');
       assert(lvSrc.includes('computeBoxIoU(box, kept.box) > 0.45'), '整图去重必须按空间 IoU > 0.45，不得按品名误删非重叠真实商品');
     },
@@ -603,7 +604,7 @@ const tests = [
     fn() {
       const cppSrc = readText('web/android/app/src/main/cpp/mnn_vlm_jni.cpp');
       assert(cppSrc.includes('\\"sampler_type\\":\\"greedy\\"'), 'mnn_vlm_jni.cpp 应启用 greedy 解码防随机采样幻觉');
-      assert(cppSrc.includes('\\"temperature\\":0.0'), 'mnn_vlm_jni.cpp temperature 应设为 0.0');
+      assert(cppSrc.includes('\\"precision\\":\\"normal\\"'), 'mnn_vlm_jni.cpp 应使用 precision=normal 防 Token 0 塌缩');
       assert(cppSrc.includes('\\"topK\\":1'), 'mnn_vlm_jni.cpp topK 应设为 1');
 
       const vueSrc = readText('web/src/components/BatchRecognizeModal.vue');
@@ -691,6 +692,74 @@ const tests = [
       ];
       const suspects = mod.selectSuspectItemsForVlmRecheck(recheckItems, 2);
       assert.deepStrictEqual(suspects.map((s) => s.index), [2, 3], '高 OCR 的 #3(idx=2) 必须先于弱 OCR 的 #4(idx=3) 复核');
+    },
+  },
+  {
+    name: '36. [v2.3.14] YOLOE-26s-pf 检测引擎接入（[1,6,8400] 多类解析 + 背景黑名单 + 55% 大框 / 0.72 IoA 清理）',
+    fn() {
+      const onnxSrc = readText('web/android/app/src/main/java/fun/dongxiu/store/OnnxVisionEngine.java');
+      const pluginSrc = readText('web/android/app/src/main/java/fun/dongxiu/store/LocalVisionPlugin.java');
+      const ciSrc = readText('.github/workflows/build-apk.yml');
+      assert(onnxSrc.includes('yoloe-26s-pf-det.onnx'), 'OnnxVisionEngine 必须使用 yoloe-26s-pf-det.onnx');
+      assert(onnxSrc.includes('excludedClassIds'), 'OnnxVisionEngine 必须加载非商品背景类黑名单');
+      assert(onnxSrc.includes('rows.length >= 6'), 'OnnxVisionEngine 必须解析 [1,6,8400] classId 通道');
+      assert(onnxSrc.includes('0.55f'), 'OnnxVisionEngine 必须剔除 >55% 面积背景大框');
+      assert(onnxSrc.includes('0.72f'), 'OnnxVisionEngine 必须抑制 IoA > 0.72 嵌套子框');
+      assert(pluginSrc.includes('yoloe26s-pf-sahi'), 'LocalVisionPlugin detectorMode 必须标记为 yoloe26s-pf-sahi');
+      assert(ciSrc.includes('scripts/export-yoloe-pf-onnx.py'), 'build-apk.yml 必须调用 export-yoloe-pf-onnx.py 导出检测模型');
+    },
+  },
+  {
+    name: '37. [v2.3.14] MNN 原生层稳定性修复（precision=normal、移除 temperature=0.0、tokenizer.mtok 兼容、取消信号）',
+    fn() {
+      const cppSrc = readText('web/android/app/src/main/cpp/mnn_vlm_jni.cpp');
+      const javaSrc = readText('web/android/app/src/main/java/fun/dongxiu/store/LocalVlmEngine.java');
+      assert(!cppSrc.includes('\\"precision\\":\\"low\\"'), 'mnn_vlm_jni.cpp 禁止强制 precision=low（会导致 Token 0 塌缩输出 !!!!）');
+      assert(!cppSrc.includes('\\"temperature\\":0.0'), 'mnn_vlm_jni.cpp 禁止强制 temperature=0.0');
+      assert(cppSrc.includes('\\"precision\\":\\"normal\\"'), 'mnn_vlm_jni.cpp 必须使用 precision=normal');
+      assert(cppSrc.includes('nativeCancelInference'), 'mnn_vlm_jni.cpp 必须提供 nativeCancelInference 取消接口');
+      assert(javaSrc.includes('tokenizer.mtok'), 'LocalVlmEngine 必须兼容 tokenizer.mtok（支持 MiniCPM-V-4.7-1B 等新版模型）');
+      assert(javaSrc.includes('minicpm-v-4.7-1b') && javaSrc.includes('qwen3.5-4b') && javaSrc.includes('qwen3.5-9b'), '模型列表必须包含 MiniCPM-V-4.7-1B / Qwen3.5-4B / Qwen3.5-9B');
+      assert(!javaSrc.includes('MODELS.put("qwen3-vl-'), '必须下架实测全崩的旧版 Qwen3-VL-2B/4B/8B');
+    },
+  },
+  {
+    name: '38. [v2.3.14] 离线快路径优先（hasClearOcrIdentity 实测正/负例 + 指纹异步 await 参数顺序修复）',
+    fn() {
+      const lvSrc = readText('web/src/utils/localVision.js');
+      const vueSrc = readText('web/src/components/BatchRecognizeModal.vue');
+      assert(vueSrc.includes('await searchSimilarProduct(store.currentStoreId'), 'BatchRecognizeModal 必须 await searchSimilarProduct 并按 (storeId, embedding) 传参');
+      assert(!vueSrc.includes('searchSimilarProduct(embedding,'), '禁止把 embedding 与 storeId 参数传反');
+      assert(vueSrc.includes('if (hasLocalBoxes)') && vueSrc.includes('refineBatchPerItemWithLocalVlm'), '已有 YOLOE 候选框时必须走快路径 + 单品按需兜底');
+
+      const catStart = lvSrc.indexOf('const CATEGORY_KEYWORDS = [');
+      const catEnd = lvSrc.indexOf('const VISUAL_LABEL_ZH =', catStart);
+      const sanStart = lvSrc.indexOf('export function sanitizeOcrForPrompt');
+      const sanEnd = lvSrc.indexOf('/**\n * 规范化单品基础品名', sanStart);
+      const clrStart = lvSrc.indexOf('const GENERIC_PLACEHOLDER_NAME_RE =');
+      const clrEnd = lvSrc.indexOf('/**\n * 批量逐件高清离线精修', clrStart);
+      const hasClearOcrIdentity = new Function(
+        lvSrc.slice(catStart, catEnd) + '\n' +
+        lvSrc.slice(sanStart, sanEnd).replace('export function ', 'function ') + '\n' +
+        lvSrc.slice(clrStart, clrEnd).replace('export function ', 'function ') + '\nreturn hasClearOcrIdentity;'
+      )();
+
+      assert.strictEqual(hasClearOcrIdentity({ name: '凤凰单丛茶', ocrText: '术东 凤凰单丛茶' }), true, '清晰中文品名应走 OCR 快路径免调 VLM');
+      assert.strictEqual(hasClearOcrIdentity({ name: 'luckincoffee LIQUID COFFEE', ocrText: 'luckincoffee LIQUID COFFEE' }), true, '清晰英文品牌名应走 OCR 快路径免调 VLM');
+      assert.strictEqual(hasClearOcrIdentity({ name: '包装商品', ocrText: 'RIGU' }), false, '通用占位名 + 乱码 OCR 必须交由 VLM 单品兜底');
+      assert.strictEqual(hasClearOcrIdentity({ name: '口香糖', ocrText: '金i送V' }), false, '2字泛指词 + 噪点 OCR 不得误走快路径');
+    },
+  },
+  {
+    name: '39. [v2.3.14] 同单品多包装特征保留修复（逐件模式不再 continue 丢弃同名变体 + 单品向量上限提升至 16）',
+    fn() {
+      const lvSrc = readText('web/src/utils/localVision.js');
+      const viSrc = readText('web/src/utils/visualIndex.js');
+      const fnStart = lvSrc.indexOf('export async function refineBatchPerItemWithLocalVlm');
+      const fnBody = lvSrc.slice(fnStart);
+      assert(!fnBody.includes('seenNames.has(normKey)'), 'refineBatchPerItemWithLocalVlm 禁止用 seenNames 直接丢弃同名变体特征');
+      assert(fnBody.includes('mergeSameSkuVariants(indexed, storeGoodsList)'), 'refineBatchPerItemWithLocalVlm 必须调用 mergeSameSkuVariants 保留全部变体切图与向量');
+      assert(viSrc.includes('merged.slice(-16)'), 'visualIndex.js 单品向量保留上限必须提升至 16 条');
     },
   },
 ];

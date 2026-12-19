@@ -839,8 +839,8 @@ export async function recognizeAllGoodsLocally(
     imageDataUrl: base64,
     imageWidth: raw?.imageWidth || 0,
     imageHeight: raw?.imageHeight || 0,
-    engine: raw?.engine || 'sku110k+pp-shituv2+ppocrv5',
-    detectorMode: raw?.detectorMode || 'sku110k',
+    engine: raw?.engine || 'yoloe26s-pf+pp-shituv2+ppocrv5',
+    detectorMode: raw?.detectorMode || 'yoloe26s-pf-sahi',
     fallbackWholeImage: Boolean(raw?.fallbackWholeImage),
     items,
   };
@@ -881,29 +881,27 @@ export async function analyzeCropWithLocalOcrAndEmbedding(base64) {
 }
 
 // =========================
-// 离线视觉大模型（MNN-LLM: Qwen3-VL-2B / 4B）与默认模式偏好
+// 离线视觉大模型（MNN-LLM: MiniCPM-V-4.7-1B / Qwen3.5-4B / 9B）与默认模式偏好
 // =========================
 const VISION_PREFS_KEY = 'dongxiu_vision_prefs_v1';
-const VLM_MODEL_IDS = ['qwen3-vl-2b', 'qwen3-vl-4b', 'qwen3-vl-8b', 'qwen3.5-9b'];
+const VLM_MODEL_IDS = ['minicpm-v-4.7-1b', 'qwen3.5-4b', 'qwen3.5-9b'];
 
 export function formatVlmShortName(modelId) {
-  if (modelId === 'qwen3.5-9b') return '9B';
-  if (modelId === 'qwen3-vl-8b') return '8B';
-  if (modelId === 'qwen3-vl-4b') return '4B';
-  if (modelId === 'qwen3-vl-2b') return '2B';
+  if (modelId === 'minicpm-v-4.7-1b') return 'MiniCPM-1B';
+  if (modelId === 'qwen3.5-4b') return 'Qwen3.5-4B';
+  if (modelId === 'qwen3.5-9b') return 'Qwen3.5-9B';
   return '大模型';
 }
 
 export function formatVlmLabel(modelId) {
+  if (modelId === 'minicpm-v-4.7-1b') return 'MiniCPM-V-4.7-1B';
+  if (modelId === 'qwen3.5-4b') return 'Qwen3.5-4B';
   if (modelId === 'qwen3.5-9b') return 'Qwen3.5-9B';
-  if (modelId === 'qwen3-vl-8b') return 'Qwen3-VL-8B';
-  if (modelId === 'qwen3-vl-4b') return 'Qwen3-VL-4B';
-  if (modelId === 'qwen3-vl-2b') return 'Qwen3-VL-2B';
   return '离线大模型';
 }
 
 export function getVisionPrefs() {
-  const fallback = { defaultMode: 'online', preferredVlmModel: 'qwen3-vl-8b' };
+  const fallback = { defaultMode: 'online', preferredVlmModel: 'qwen3.5-4b' };
   try {
     const raw = localStorage.getItem(VISION_PREFS_KEY);
     if (!raw) return fallback;
@@ -937,29 +935,20 @@ export async function getVlmModelsStatus() {
       loadedModelId: '',
       models: [
         {
-          id: 'qwen3-vl-2b',
-          name: 'Qwen3-VL-2B（轻量版）',
-          subtitle: '约 1.5 GB · 8GB 内存手机流畅运行，出结果更快',
-          recommendTag: '轻量快',
-          approxBytes: 1480 * 1024 * 1024,
+          id: 'minicpm-v-4.7-1b',
+          name: 'MiniCPM-V-4.7-1B（超轻量快）',
+          subtitle: '约 1.5 GB · 超轻量极速单品兜底，支持 4×/16× 视觉压缩，8GB 内存流畅运行',
+          recommendTag: '超轻量快',
+          approxBytes: 1560 * 1024 * 1024,
           downloaded: false,
           diskBytes: 0,
         },
         {
-          id: 'qwen3-vl-4b',
-          name: 'Qwen3-VL-4B（均衡版）',
-          subtitle: '约 3.0 GB · 速度与精度均衡，日常快速识别',
-          recommendTag: '均衡',
-          approxBytes: 2960 * 1024 * 1024,
-          downloaded: false,
-          diskBytes: 0,
-        },
-        {
-          id: 'qwen3-vl-8b',
-          name: 'Qwen3-VL-8B（旗舰版）',
-          subtitle: '约 5.1 GB · 12GB 内存旗舰机推荐，中文商品识别与复杂货架理解大幅跃升',
-          recommendTag: '12GB推荐',
-          approxBytes: 5455 * 1024 * 1024,
+          id: 'qwen3.5-4b',
+          name: 'Qwen3.5-4B（均衡推荐）',
+          subtitle: '约 2.85 GB · 新一代 4B 多模态，单品包装文字与品牌识别精度高、速度快',
+          recommendTag: '推荐',
+          approxBytes: 2920 * 1024 * 1024,
           downloaded: false,
           diskBytes: 0,
         },
@@ -1565,7 +1554,7 @@ export function mergeSameSkuVariants(mappedItems = [], storeGoodsList = []) {
 export async function analyzeWholeImageWithLocalVlm(
   imageDataUrl,
   existingCategories = [],
-  modelId = 'qwen3-vl-8b'
+  modelId = 'qwen3.5-4b'
 ) {
   if (!Capacitor.isNativePlatform()) {
     throw new Error('离线视觉大模型仅在安卓客户端可用');
@@ -1585,7 +1574,7 @@ export async function analyzeWholeImageWithLocalVlm(
 
   const t0 = Date.now();
   // 576 / 512 为 Qwen3-VL / Qwen3.5 官方 32px 视觉网格的整数倍，消除非整数缩放模糊并保持快速推理
-  const maxSide = modelId === 'qwen3.5-9b' || modelId === 'qwen3-vl-8b' ? 576 : 512;
+  const maxSide = modelId === 'qwen3.5-9b' ? 576 : 512;
   let rawRes;
   try {
     rawRes = await LocalVision.analyzeImageWithVlm({
@@ -1692,7 +1681,7 @@ export async function identifySingleItemWithLocalVlm(
   ocrText = '',
   barcode = '',
   existingCategories = [],
-  modelId = 'qwen3-vl-4b',
+  modelId = 'qwen3.5-4b',
   maxSide = 384,
   siblingHint = ''
 ) {
@@ -1772,59 +1761,90 @@ ${catHint}
 }
 
 /**
- * 批量逐件高清离线精修（SKU-110K 零售框选 + PP-ShiTuV2 指纹秒认 + 逐件高清 VLM 精修）
+ * 判断单件商品的高清 PP-OCRv5 识别结果是否已足够明确（快路径直出，无需调离线 VLM）：
+ * 1. 名称非泛指词（如「包装商品」「瓶装商品」「未命名」）
+ * 2. 至少包含 4 个有效汉字，或包含已知零售品牌/品名词且长度 >= 3，或包含清晰英文品牌词（>= 6 字母）
+ */
+const GENERIC_PLACEHOLDER_NAME_RE = /^(包装商品|瓶装商品|盒装商品|袋装物品|袋装\/包袋|待确认商品|未知商品|商品\d*|饮料|零食|食品|饮品)$/;
+
+export function hasClearOcrIdentity(item = {}) {
+  const name = String(item?.name || '').trim();
+  const cleanOcr = sanitizeOcrForPrompt(item?.ocrText || '');
+  if (!name || !cleanOcr || GENERIC_PLACEHOLDER_NAME_RE.test(name)) return false;
+  if (item?.ocrContradiction) return false;
+  const zhCount = (name.match(/[\u4e00-\u9fa5]/g) || []).length;
+  if (zhCount >= 4) return true;
+  const enLong = /[A-Za-z]{6,}/.test(name);
+  if (enLong && cleanOcr.length >= 6) return true;
+  const lower = name.toLowerCase();
+  const hitKnown = CATEGORY_KEYWORDS.some((rule) =>
+    rule.keywords.some((kw) => kw.length >= 2 && lower.includes(kw.toLowerCase()))
+  );
+  return hitKnown && name.replace(/\s+/g, '').length >= 3;
+}
+
+/**
+ * 批量逐件高清离线精修（YOLOE-26s-pf 通用框选 + PP-ShiTuV2 指纹秒认 + PP-OCRv5 快路径直出 + 仅弱 OCR 单品按需调 VLM）：
+ * - 严格保留同品牌不同颜色/口味/新旧包装的全部 1:1 切图与 512 维特征向量（通过 mergeSameSkuVariants 归并，不再 continue 丢弃）
  */
 export async function refineBatchPerItemWithLocalVlm(
   localItems = [],
   existingCategories = [],
-  modelId = 'qwen3-vl-4b',
+  modelId = 'qwen3.5-4b',
   storeId = '',
   onProgress = null,
-  shouldAbort = null
+  shouldAbort = null,
+  storeGoodsList = []
 ) {
   if (!Capacitor.isNativePlatform()) {
     throw new Error('离线视觉大模型仅在安卓客户端可用');
   }
   const isAborted = () => typeof shouldAbort === 'function' && Boolean(shouldAbort());
   const candidates = (localItems || []).slice(0, 12);
-  const seenNames = new Set();
   const refined = [];
   let totalMs = 0;
   let vlmAppliedCount = 0;
   let visualHitCount = 0;
+  let ocrFastHitCount = 0;
   let lastRawPreview = '';
 
   for (let idx = 0; idx < candidates.length; idx++) {
     if (isAborted()) {
-      return { aborted: true, model: '', elapsedMs: totalMs, refinedCount: vlmAppliedCount, visualHitCount, vlmApplied: false, rawPreview: '', items: [] };
+      return { aborted: true, model: '', elapsedMs: totalMs, refinedCount: vlmAppliedCount, visualHitCount, ocrFastHitCount, vlmApplied: false, rawPreview: '', items: [] };
     }
     const orig = candidates[idx];
     if (typeof onProgress === 'function') {
       onProgress(idx + 1, candidates.length, orig);
     }
 
-    // 1. 若已被 PP-ShiTuV2 本地商品指纹库高置信度命中，直接跳过大模型省时间
-    if (orig.visualMatch && orig.visualMatch.score >= 0.78 && orig.visualMatch.name) {
+    // 1. 快路径 A：已被 PP-ShiTuV2 本地商品指纹库高置信度命中，直接跳过大模型秒认
+    if (orig.visualMatch && orig.visualMatch.score >= 0.76 && orig.visualMatch.name) {
       visualHitCount++;
-      const normKey = orig.visualMatch.name.toLowerCase().replace(/\s+/g, '');
-      if (!seenNames.has(normKey)) {
-        seenNames.add(normKey);
-        refined.push({
-          ...orig,
-          name: orig.visualMatch.name,
-          rawCategory: orig.visualMatch.category || orig.category || '',
-        });
-      }
+      refined.push({
+        ...orig,
+        name: orig.visualMatch.name,
+        rawCategory: orig.visualMatch.category || orig.category || '',
+      });
       continue;
     }
 
-    // 2. 无裁剪图则跳过 VLM
+    // 2. 快路径 B：PP-OCRv5 已清晰读出完整品名/品牌，直接信任真实印刷文字，免调 VLM 防瞎猜提速
+    if (hasClearOcrIdentity(orig)) {
+      ocrFastHitCount++;
+      refined.push({
+        ...orig,
+        rawCategory: orig.category || orig.suggestedCategory || '',
+      });
+      continue;
+    }
+
+    // 3. 无裁剪图则跳过 VLM
     if (!orig.cropBase64) {
       refined.push(orig);
       continue;
     }
 
-    // 3. 单件高清图 + 单件 OCR 送给离线 VLM（每件独享 420×420 清晰度）
+    // 4. 仅对「未命中指纹库且 OCR 残缺」的单品切图按需调用离线 VLM 兜底
     const res = await identifySingleItemWithLocalVlm(
       orig.cropBase64,
       orig.ocrText || orig.name || '',
@@ -1833,7 +1853,7 @@ export async function refineBatchPerItemWithLocalVlm(
       modelId
     );
     if (isAborted()) {
-      return { aborted: true, model: '', elapsedMs: totalMs, refinedCount: vlmAppliedCount, visualHitCount, vlmApplied: false, rawPreview: '', items: [] };
+      return { aborted: true, model: '', elapsedMs: totalMs, refinedCount: vlmAppliedCount, visualHitCount, ocrFastHitCount, vlmApplied: false, rawPreview: '', items: [] };
     }
     totalMs += res.elapsedMs;
 
@@ -1851,11 +1871,6 @@ export async function refineBatchPerItemWithLocalVlm(
     if (!rawName || VLM_DISTRACTOR_RE.test(rawName)) {
       continue;
     }
-    const normKey = rawName.toLowerCase().replace(/\s+/g, '');
-    if (normKey && seenNames.has(normKey)) {
-      continue;
-    }
-    if (normKey) seenNames.add(normKey);
 
     const specs = res.spec
       ? [{ key: '规格', value: res.spec }]
@@ -1872,16 +1887,22 @@ export async function refineBatchPerItemWithLocalVlm(
     });
   }
 
+  // 统一执行同品牌不同颜色/口味/新旧包装归并，完整保留每件变体的 1:1 切图与 512 维特征
+  const indexed = refined.map((it, idx) => ({ ...it, index: idx + 1 }));
+  mergeSameSkuVariants(indexed, storeGoodsList);
+
+  const fastApplied = vlmAppliedCount > 0 || visualHitCount > 0 || ocrFastHitCount > 0;
   return {
-    model: vlmAppliedCount > 0 || visualHitCount > 0
-      ? `单品高清精修 · ${formatVlmShortName(modelId)}`
-      : `单品精修 · ${formatVlmShortName(modelId)}（未生效）`,
+    model: fastApplied
+      ? `快路径 + 单品兜底 · ${formatVlmShortName(modelId)}`
+      : `单品兜底 · ${formatVlmShortName(modelId)}（未生效）`,
     elapsedMs: totalMs,
     refinedCount: vlmAppliedCount,
     visualHitCount,
-    vlmApplied: vlmAppliedCount > 0 || visualHitCount > 0,
+    ocrFastHitCount,
+    vlmApplied: fastApplied,
     rawPreview: lastRawPreview,
-    items: refined,
+    items: indexed,
   };
 }
 

@@ -118,7 +118,7 @@ export async function upsertProductVectors(storeId, product, rawVectors = []) {
           category: String(product?.category || prev?.category || '').trim(),
           code: String(product?.code || prev?.code || '').trim(),
           price: Number(product?.price) || Number(prev?.price) || 0,
-          vectors: merged.slice(-8),
+          vectors: merged.slice(-16),
           updatedAt: Date.now(),
         };
         os.put(record);

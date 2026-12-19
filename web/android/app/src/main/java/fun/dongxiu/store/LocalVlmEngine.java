@@ -114,29 +114,21 @@ public class LocalVlmEngine {
 
     private static final Map<String, ModelSpec> MODELS = new LinkedHashMap<>();
     static {
-        MODELS.put("qwen3-vl-2b", new ModelSpec(
-                "qwen3-vl-2b",
-                "Qwen3-VL-2B（轻量版）",
-                "MNN/Qwen3-VL-2B-Instruct-MNN",
-                "约 1.5 GB · 8GB 内存手机流畅运行，出结果更快",
-                "轻量快",
-                1480L * 1024L * 1024L
+        MODELS.put("minicpm-v-4.7-1b", new ModelSpec(
+                "minicpm-v-4.7-1b",
+                "MiniCPM-V-4.7-1B（超轻量快）",
+                "MNN/MiniCPM-V-4.7-1B-MNN",
+                "约 1.5 GB · 超轻量极速单品兜底，支持 4×/16× 视觉压缩，8GB 内存流畅运行",
+                "超轻量快",
+                1560L * 1024L * 1024L
         ));
-        MODELS.put("qwen3-vl-4b", new ModelSpec(
-                "qwen3-vl-4b",
-                "Qwen3-VL-4B（均衡版）",
-                "MNN/Qwen3-VL-4B-Instruct-MNN",
-                "约 3.0 GB · 速度与精度均衡，日常快速识别",
-                "均衡",
-                2960L * 1024L * 1024L
-        ));
-        MODELS.put("qwen3-vl-8b", new ModelSpec(
-                "qwen3-vl-8b",
-                "Qwen3-VL-8B（旗舰版）",
-                "MNN/Qwen3-VL-8B-Instruct-MNN",
-                "约 5.1 GB · 12GB 内存旗舰机推荐，中文商品识别与复杂货架理解大幅跃升",
-                "12GB推荐",
-                5455L * 1024L * 1024L
+        MODELS.put("qwen3.5-4b", new ModelSpec(
+                "qwen3.5-4b",
+                "Qwen3.5-4B（均衡推荐）",
+                "MNN/Qwen3.5-4B-MNN",
+                "约 2.85 GB · 新一代 4B 多模态，单品包装文字与品牌识别精度高、速度快",
+                "推荐",
+                2920L * 1024L * 1024L
         ));
         MODELS.put("qwen3.5-9b", new ModelSpec(
                 "qwen3.5-9b",
@@ -160,6 +152,7 @@ public class LocalVlmEngine {
 
     private native String nativeLoadModel(String configPath, String tmpDir, int threads, boolean disableThinking);
     private native String nativeAnalyzeImage(String imagePath, String prompt, int maxTokens);
+    private native void nativeCancelInference();
     private native void nativeReleaseModel();
 
     public boolean isNativeReady() {
@@ -221,14 +214,17 @@ public class LocalVlmEngine {
         File cfg = new File(dir, "config.json");
         File llmCfg = new File(dir, "llm_config.json");
         File llm = new File(dir, "llm.mnn");
-        File tok = new File(dir, "tokenizer.txt");
+        File tokTxt = new File(dir, "tokenizer.txt");
+        File tokMtok = new File(dir, "tokenizer.mtok");
         File vis = new File(dir, "visual.mnn");
         File w1 = new File(dir, "llm.mnn.weight");
         File w2 = new File(dir, "visual.mnn.weight");
         if (!cfg.exists() || !cfg.canRead() || cfg.length() < 20L) return "缺少或损坏 config.json";
         if (!llmCfg.exists() || !llmCfg.canRead() || llmCfg.length() < 20L) return "缺少或损坏 llm_config.json";
         if (!llm.exists() || !llm.canRead()) return "缺少 llm.mnn";
-        if (!tok.exists() || !tok.canRead()) return "缺少 tokenizer.txt";
+        boolean hasTok = (tokTxt.exists() && tokTxt.canRead() && tokTxt.length() > 100L)
+                || (tokMtok.exists() && tokMtok.canRead() && tokMtok.length() > 100L);
+        if (!hasTok) return "缺少 tokenizer.txt / tokenizer.mtok";
         if (!vis.exists() || !vis.canRead()) return "缺少 visual.mnn";
         if (!w1.exists() || !w1.canRead() || w1.length() < 100_000_000L) {
             return "llm.mnn.weight 不完整(" + (w1.exists() ? (w1.length() / (1024 * 1024)) + "MB" : "缺失") + ")";
@@ -847,7 +843,7 @@ public class LocalVlmEngine {
 
         String[] reqFiles = new String[]{
                 "config.json", "llm_config.json", "llm.mnn", "llm.mnn.weight",
-                "tokenizer.txt", "visual.mnn", "visual.mnn.weight"
+                "visual.mnn", "visual.mnn.weight"
         };
         for (String rf : reqFiles) {
             File f = new File(modelDir, rf);
@@ -857,6 +853,13 @@ public class LocalVlmEngine {
             if (!f.canRead()) {
                 throw new IllegalStateException("无权限读取模型文件（" + rf + "），请到「设置」中开启文件存储权限");
             }
+        }
+        File tokTxt = new File(modelDir, "tokenizer.txt");
+        File tokMtok = new File(modelDir, "tokenizer.mtok");
+        boolean hasTok = (tokTxt.exists() && tokTxt.canRead() && tokTxt.length() > 100L)
+                || (tokMtok.exists() && tokMtok.canRead() && tokMtok.length() > 100L);
+        if (!hasTok) {
+            throw new IllegalStateException("模型分词器文件缺失（tokenizer.txt / tokenizer.mtok），请到「设置」中删除后重新下载");
         }
 
         File cfgFile = new File(modelDir, "config.json");
@@ -912,6 +915,12 @@ public class LocalVlmEngine {
             throw new IllegalStateException("离线模型推理失败：" + (raw != null ? raw.substring(8) : "空响应"));
         }
         return raw;
+    }
+
+    public void cancelInference() {
+        if (nativeReady) {
+            nativeCancelInference();
+        }
     }
 
     public synchronized void releaseModel() {

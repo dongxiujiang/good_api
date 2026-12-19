@@ -1,5 +1,6 @@
 #include <jni.h>
 #include <android/log.h>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -20,6 +21,7 @@ namespace {
 std::mutex g_mutex;
 Llm* g_llm = nullptr;
 std::string g_loaded_config;
+std::atomic<bool> g_cancel_requested{false};
 
 std::string jstringToStd(JNIEnv* env, jstring jstr) {
     if (!jstr) return "";
@@ -88,10 +90,9 @@ Java_fun_dongxiu_store_LocalVlmEngine_nativeLoadModel(
             cfg << "\"use_mmap\":false,";
         }
         cfg << "\"thread_num\":" << threads << ","
-            << "\"precision\":\"low\","
+            << "\"precision\":\"normal\","
             << "\"memory\":\"low\","
             << "\"sampler_type\":\"greedy\","
-            << "\"temperature\":0.0,"
             << "\"topK\":1,"
             << "\"penalty\":1.05,"
             << "\"max_new_tokens\":2048,";
@@ -99,7 +100,7 @@ Java_fun_dongxiu_store_LocalVlmEngine_nativeLoadModel(
             cfg << "\"jinja\":{\"context\":{\"enable_thinking\":false}},";
         }
         cfg << "\"mllm\":{\"backend_type\":\"cpu\",\"thread_num\":" << threads
-            << ",\"precision\":\"low\",\"memory\":\"low\"}"
+            << ",\"precision\":\"normal\",\"memory\":\"low\"}"
             << "}";
 
         if (!llm->set_config(cfg.str())) {
@@ -153,7 +154,13 @@ Java_fun_dongxiu_store_LocalVlmEngine_nativeAnalyzeImage(
         jstring jImagePath,
         jstring jPrompt,
         jint jMaxTokens) {
+    if (g_cancel_requested.exchange(false)) {
+        return env->NewStringUTF("__ERR__:CANCELLED");
+    }
     std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_cancel_requested.exchange(false)) {
+        return env->NewStringUTF("__ERR__:CANCELLED");
+    }
     if (g_llm == nullptr) {
         return env->NewStringUTF("__ERR__:MODEL_NOT_LOADED");
     }
@@ -186,6 +193,14 @@ Java_fun_dongxiu_store_LocalVlmEngine_nativeAnalyzeImage(
         LOGE("Unknown exception during MNN VLM inference");
         return env->NewStringUTF("__ERR__:UNKNOWN_EXCEPTION");
     }
+}
+
+JNIEXPORT void JNICALL
+Java_fun_dongxiu_store_LocalVlmEngine_nativeCancelInference(
+        JNIEnv* /* env */,
+        jobject /* thiz */) {
+    g_cancel_requested.store(true);
+    LOGI("MNN VLM inference cancel requested");
 }
 
 JNIEXPORT void JNICALL

@@ -18,7 +18,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import ai.onnxruntime.OnnxTensor;
 import ai.onnxruntime.OrtEnvironment;
@@ -26,13 +28,14 @@ import ai.onnxruntime.OrtSession;
 
 /**
  * 纯端侧 ONNX Runtime 视觉引擎：
- * 1. SKU-110K YOLO11n (640x640) 零售商品目标检测
+ * 1. YOLOE-26s Prompt-Free (640x640, 4585 开放词表精简检测头 [1,6,8400]) 通用零售商品目标检测
  * 2. PP-ShiTuV2 (PPLCNetV2 224x224 -> 512维 L2归一化特征向量) 工业级商品视觉指纹提取
  * 3. PP-OCRv5 Mobile ONNX (Det + Rec) 中文包装文字检测与识别
  */
 public class OnnxVisionEngine {
     private static final String ASSET_DIR = "models";
-    private static final String YOLO_MODEL = "sku110k-yolo11-n640.onnx";
+    private static final String YOLO_MODEL = "yoloe-26s-pf-det.onnx";
+    private static final String YOLO_EXCLUDED_IDS_FILE = "yoloe_pf_excluded_ids.txt";
     private static final String SHITU_REC_MODEL = "pp_shituv2_rec.onnx";
     private static final String DET_MODEL = "ppocrv5_det.onnx";
     private static final String REC_MODEL = "ppocrv5_rec.onnx";
@@ -98,6 +101,7 @@ public class OnnxVisionEngine {
     private String detInputName;
     private String recInputName;
     private List<String> vocab;
+    private Set<Integer> excludedClassIds;
 
     public OnnxVisionEngine(Context context) {
         this.appContext = context.getApplicationContext();
@@ -156,6 +160,23 @@ public class OnnxVisionEngine {
 
     private synchronized void ensureYolo() throws Exception {
         ensureEnv();
+        if (excludedClassIds == null) {
+            Set<Integer> ids = new HashSet<>();
+            try (InputStream is = appContext.getAssets().open(ASSET_DIR + "/" + YOLO_EXCLUDED_IDS_FILE);
+                 BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    String trimmed = line.trim();
+                    if (trimmed.isEmpty()) continue;
+                    try {
+                        ids.add(Integer.parseInt(trimmed));
+                    } catch (NumberFormatException ignored) {}
+                }
+            } catch (Exception ignored) {
+                // 缺少黑名单文件时不阻塞主检测
+            }
+            excludedClassIds = ids;
+        }
         if (yoloSession == null) {
             File f = ensureModelFile(YOLO_MODEL);
             try (OrtSession.SessionOptions opts = buildSessionOptions()) {
@@ -361,14 +382,21 @@ public class OnnxVisionEngine {
         try (OnnxTensor inputTensor = OnnxTensor.createTensor(
                 env, FloatBuffer.wrap(inp.data), new long[]{1, 3, YOLO_SIZE, YOLO_SIZE});
              OrtSession.Result result = yoloSession.run(Collections.singletonMap(yoloInputName, inputTensor))) {
-            float[][][] out = (float[][][]) result.get(0).getValue(); // [1, 5, 8400]
+            // YOLOE-26s-pf-det 输出 [1, 6, 8400] = [cx, cy, bw, bh, max_score, class_id]（同时兼容旧 [1, 5, 8400]）
+            float[][][] out = (float[][][]) result.get(0).getValue();
             float[][] rows = out[0];
+            boolean hasClassId = rows.length >= 6;
             int numAnchors = rows[0].length;
-            float minSide = Math.max(18f, Math.min(inp.origW, inp.origH) * 0.022f);
+            float minSide = Math.max(20f, Math.min(inp.origW, inp.origH) * 0.022f);
+            float maxArea = 0.55f * inp.origW * inp.origH;
 
             for (int i = 0; i < numAnchors; i++) {
                 float conf = rows[4][i];
                 if (conf < confThresh) continue;
+                int classId = hasClassId ? Math.round(rows[5][i]) : -1;
+                if (hasClassId && excludedClassIds != null && excludedClassIds.contains(classId)) {
+                    continue;
+                }
                 float cx = rows[0][i];
                 float cy = rows[1][i];
                 float bw = rows[2][i];
@@ -384,8 +412,11 @@ public class OnnxVisionEngine {
                 x2 = Math.max(0f, Math.min(inp.origW, x2));
                 y2 = Math.max(0f, Math.min(inp.origH, y2));
 
-                if ((x2 - x1) < minSide || (y2 - y1) < minSide) continue;
-                candidates.add(new ProductBox(x1 + offsetX, y1 + offsetY, x2 + offsetX, y2 + offsetY, conf));
+                float boxW = x2 - x1;
+                float boxH = y2 - y1;
+                if (boxW < minSide || boxH < minSide) continue;
+                if (boxW * boxH > maxArea) continue;
+                candidates.add(new ProductBox(x1 + offsetX, y1 + offsetY, x2 + offsetX, y2 + offsetY, conf, classId));
             }
         }
         return candidates;
@@ -404,7 +435,7 @@ public class OnnxVisionEngine {
         for (ProductBox box : candidates) {
             boolean suppressed = false;
             for (ProductBox k : kept) {
-                if (computeIoU(box, k) > iouThresh || (dropGiantContainer && computeIoAMin(box, k) > 0.65f)) {
+                if (computeIoU(box, k) > iouThresh || computeIoAMin(box, k) > 0.72f) {
                     suppressed = true;
                     break;
                 }
@@ -415,13 +446,13 @@ public class OnnxVisionEngine {
             }
         }
 
-        // 若存在多个有效目标，剔除占满整张图 (>82% 面积) 的背景大框，以及相对正常商品过小的杂物碎片 (<0.35% 面积，如键盘按键)
+        // 若存在多个有效目标，剔除占满大半张图 (>55% 面积) 的背景大框，以及相对正常商品过小的杂物碎片 (<0.35% 面积)
         if (dropGiantContainer && kept.size() >= 2) {
             float imgArea = Math.max(1f, (float) origW * origH);
             boolean hasNormalProduct = false;
             for (ProductBox b : kept) {
                 float ratio = ((b.x2 - b.x1) * (b.y2 - b.y1)) / imgArea;
-                if (ratio >= 0.010f && ratio <= 0.82f) {
+                if (ratio >= 0.010f && ratio <= 0.55f) {
                     hasNormalProduct = true;
                     break;
                 }
@@ -429,7 +460,7 @@ public class OnnxVisionEngine {
             List<ProductBox> filtered = new ArrayList<>(kept.size());
             for (ProductBox b : kept) {
                 float ratio = ((b.x2 - b.x1) * (b.y2 - b.y1)) / imgArea;
-                if (ratio > 0.82f) continue;
+                if (ratio > 0.55f) continue;
                 if (hasNormalProduct && ratio < 0.0035f) continue;
                 filtered.add(b);
             }

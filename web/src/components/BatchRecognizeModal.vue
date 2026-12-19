@@ -55,7 +55,7 @@
           <Camera :size="40" class="accent-icon" />
           <h3>拍一排货架或一堆商品，一次全部识别</h3>
           <p class="muted-sm">
-            支持在线 AI 与手机本地离线大模型（Qwen3-VL 2B / 4B）自由切换，自动识别品名、分类、抠图并留存多角度样本图。
+            支持在线 AI 与手机本地离线流水线（YOLOE-26s + PP-ShiTuV2 + PP-OCRv5 + MiniCPM-V / Qwen3.5 单品兜底）自由切换，自动识别品名、分类、抠图并留存多包装样本特征。
           </p>
           <div class="vlm-mode-bar">
             <button
@@ -577,6 +577,7 @@ const currentModeBadge = computed(() => {
 const detectorModeLabel = computed(() => {
   if (aiModelUsed.value) return aiModelUsed.value;
   if (fallbackWholeImage.value || detectorMode.value === 'whole-image') return '整图兜底';
+  if (detectorMode.value === 'yoloe26s-pf-sahi') return 'YOLOE-26s 通用商品检测 + 指纹检索';
   if (detectorMode.value === 'sku110k-sahi') return 'SKU-110K 多尺度商品检测 + 指纹检索';
   if (detectorMode.value === 'sku110k') return 'SKU-110K 零售商品检测 + 指纹检索';
   return '';
@@ -1107,7 +1108,7 @@ async function applyVisionItems(data, prevLocalItems = []) {
     });
 
     const visualMatch = embedding.length >= 64
-      ? searchSimilarProduct(embedding, store.currentStoreId || '', 0.72)
+      ? await searchSimilarProduct(store.currentStoreId || '', embedding, 0.72)
       : null;
 
     const normName = name.toLowerCase().replace(/\s+/g, '');
@@ -1199,7 +1200,58 @@ async function runLocalVlmWholeImageAnalysis(explicitModelId = '', inheritedRunI
   recognizingSubtext.value = '一次推理同时找出全部商品坐标、品名与分类（自动排除键盘/桌面杂物），随后自动提取 512 维视觉指纹';
   try {
     const prevLocalItems = [...items.value];
-    // 优先走离线 VLM「整图一步定位 + 识名 + 分类」，彻底摆脱 SKU-110K 对近景/桌面大件商品漏检和误框键盘按键问题
+    // 快路径优先：已有 YOLOE-26s 切出的单品框时，直接走「PP-ShiTuV2 指纹秒认 + PP-OCRv5 直出 + 仅弱 OCR 单品按需调 VLM 兜底」，不再让 VLM 整图画框
+    if (hasLocalBoxes) {
+      const msgInit = `正在执行快路径识别（指纹库 + 高清 OCR + ${formatVlmShortName(targetModel)} 单品按需兜底）...`;
+      vlmProgressText.value = msgInit;
+      recognizingText.value = msgInit;
+      const res = await refineBatchPerItemWithLocalVlm(
+        prevLocalItems,
+        store.categories,
+        targetModel,
+        store.currentStoreId || '',
+        (cur, total) => {
+          if (runId !== activeRunId) return;
+          const msg = `正在校验单品 ${cur}/${total}（指纹/OCR 优先，弱字项交由 ${formatVlmShortName(targetModel)}）...`;
+          recognizingText.value = msg;
+          vlmProgressText.value = msg;
+        },
+        () => runId !== activeRunId,
+        store.goodsList
+      );
+      if (runId !== activeRunId || res?.aborted) return 0;
+      aiModelUsed.value = res.model || '快路径 + 单品兜底';
+      const mapped = (res.items || []).map((it, idx) => {
+        const rawCat = String(it.rawCategory || it.category || '').trim();
+        const matchedCat = store.categories.find((c) => c === rawCat) || '';
+        const suggestedCat = matchedCat ? '' : rawCat;
+        return {
+          ...it,
+          index: idx + 1,
+          category: matchedCat,
+          suggestedCategory: suggestedCat,
+        };
+      });
+      mergeSameSkuVariants(mapped, store.goodsList);
+      items.value = mapped;
+      activeIndex.value = mapped[0]?.index || 0;
+      flushSaveDraft();
+      const sec = res.elapsedMs ? `（VLM 耗时 ${(res.elapsedMs / 1000).toFixed(1)}s）` : '（纯快路径 <1s）';
+      showToast(
+        `${aiModelUsed.value} 完成：${mapped.length} 件（指纹 ${res.visualHitCount || 0} / OCR ${res.ocrFastHitCount || 0} / VLM ${res.refinedCount || 0}）${sec}`,
+        'success'
+      );
+      await captureDebugResultShot({
+        photoDataUrl: photoPreview.value,
+        items: mapped,
+        modelName: aiModelUsed.value,
+        scene: aiScene.value,
+        summaryText: `快路径完成：指纹 ${res.visualHitCount || 0} / OCR ${res.ocrFastHitCount || 0} / VLM ${res.refinedCount || 0}`,
+      });
+      return mapped.length;
+    }
+
+    // 仅当通用检测未切出候选框时，才回退到离线 VLM 整图定位
     const wholeImg = await compressDataUrl(photoPreview.value, 1024, 0.86);
     if (runId !== activeRunId) return 0;
     const wholeRes = await analyzeWholeImageWithLocalVlm(

@@ -223,7 +223,7 @@ public class LocalVisionPlugin extends Plugin {
             call.reject("缺少图片数据");
             return;
         }
-        final float confThresh = call.getFloat("confThreshold", 0.20f);
+        final float confThresh = call.getFloat("confThreshold", 0.18f);
         final int maxItems = Math.max(1, Math.min(100, call.getInt("maxItems", 80)));
 
         executor.execute(() -> {
@@ -238,12 +238,12 @@ public class LocalVisionPlugin extends Plugin {
                 int imgW = bitmap.getWidth();
                 int imgH = bitmap.getHeight();
 
-                // SAHI 2x2 重叠切片 + 整图多尺度 SKU-110K 零售商品主体检测（防小件/散放漏检）
+                // SAHI 2x2 重叠切片 + 整图多尺度 YOLOE-26s Prompt-Free 通用商品检测
                 List<OnnxVisionEngine.ProductBox> boxes =
                         onnxEngine.detectProductsMultiScale(bitmap, confThresh, 0.45f, maxItems);
-                String detectorMode = "sku110k-sahi";
+                String detectorMode = "yoloe26s-pf-sahi";
                 if (boxes.isEmpty()) {
-                    boxes = onnxEngine.detectProductsMultiScale(bitmap, 0.13f, 0.45f, maxItems);
+                    boxes = onnxEngine.detectProductsMultiScale(bitmap, 0.12f, 0.45f, maxItems);
                 }
 
                 boolean fallbackWholeImage = false;

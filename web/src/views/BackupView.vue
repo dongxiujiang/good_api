@@ -60,7 +60,7 @@
         </button>
       </div>
 
-      <div class="vlm-section-label" style="margin-top: 14px">可选下载离线视觉大模型（Qwen3-VL / Qwen3.5）</div>
+      <div class="vlm-section-label" style="margin-top: 14px">可选下载离线视觉大模型（MiniCPM-V / Qwen3.5 单品兜底）</div>
       <div v-if="!isNativeApp" class="vlm-warn-tip">
         离线视觉大模型仅支持在安卓客户端内下载与运行，网页端默认使用在线 AI。
       </div>
